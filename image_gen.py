@@ -37,7 +37,7 @@ def _cloudflare(prompt: str, account_id: str, token: str) -> bytes:
     response = requests.post(
         f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{CLOUDFLARE_IMAGE_MODEL}",
         headers={"Authorization": f"Bearer {token}"},
-        json={"prompt": prompt, "steps": IMAGE_STEPS, "seed": random.randint(1, 2**31 - 1)},
+        json={"prompt": prompt, "steps": IMAGE_STEPS},  # this model rejects a "seed" field
         timeout=120,
     )
     if not response.ok:

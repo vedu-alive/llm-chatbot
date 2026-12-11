@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import struct
 import wave
 from concurrent.futures import ThreadPoolExecutor
 
@@ -111,15 +112,35 @@ def _groq_chunk(text: str, api_key: str) -> bytes:
     return response.content
 
 
+def _wav_pcm(clip: bytes) -> tuple[tuple[int, int, int], bytes]:
+    """Return ((channels, sample width, frame rate), raw PCM) for a WAV clip.
+
+    Groq streams its WAVs, so the header's length fields are placeholders. Read the format
+    from the "fmt " chunk and take the audio as everything after the "data" chunk header.
+    """
+    fmt_at = clip.find(b"fmt ", 12)
+    data_at = clip.find(b"data", 12)
+    if fmt_at < 0 or data_at < 0:
+        raise ValueError("not a WAV clip")
+    channels, rate = struct.unpack_from("<HI", clip, fmt_at + 10)
+    bits = struct.unpack_from("<H", clip, fmt_at + 22)[0]
+    width = bits // 8
+    pcm = clip[data_at + 8:]
+    frame = channels * width
+    return (channels, width, rate), pcm[: len(pcm) - len(pcm) % frame]
+
+
 def _join_wavs(parts: list[bytes]) -> bytes:
-    """Concatenate WAV clips that share one format into a single WAV."""
+    """Concatenate WAV clips that share one format into one WAV with a correct header."""
     out = io.BytesIO()
     with wave.open(out, "wb") as writer:
         for i, part in enumerate(parts):
-            with wave.open(io.BytesIO(part), "rb") as reader:
-                if i == 0:
-                    writer.setparams(reader.getparams())
-                writer.writeframes(reader.readframes(reader.getnframes()))
+            (channels, width, rate), pcm = _wav_pcm(part)
+            if i == 0:
+                writer.setnchannels(channels)
+                writer.setsampwidth(width)
+                writer.setframerate(rate)
+            writer.writeframes(pcm)
     return out.getvalue()
 
 
@@ -127,7 +148,7 @@ def _synthesize_groq(text: str, api_key: str) -> bytes:
     chunks = _chunk_text(text)
     with ThreadPoolExecutor(max_workers=4) as pool:
         parts = list(pool.map(lambda chunk: _groq_chunk(chunk, api_key), chunks))
-    return parts[0] if len(parts) == 1 else _join_wavs(parts)
+    return _join_wavs(parts)  # also gives a single clip a correct header
 
 
 def audio_mime(audio: bytes) -> str:

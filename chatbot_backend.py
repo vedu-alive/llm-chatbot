@@ -1,0 +1,595 @@
+from langgraph.graph import StateGraph, START
+import requests
+import tempfile
+from typing import TypedDict, Annotated, Dict, Any, Optional
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, RemoveMessage, AIMessage
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.vectorstores import FAISS
+from langgraph.graph.message import add_messages, REMOVE_ALL_MESSAGES
+from langgraph.types import interrupt
+import asyncio
+# from langgraph.checkpoint.memory import MemorySaver
+#* Persistent
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
+from langchain_mcp_adapters.client import MultiServerMCPClient
+from langchain_huggingface import HuggingFaceEmbeddings
+import aiosqlite
+import threading
+import shutil
+from pathlib import Path
+
+#*Tools
+from langchain_core.tools import tool, BaseTool
+from langchain_core.runnables import RunnableConfig
+from langgraph.prebuilt import ToolNode, tools_condition
+
+from langchain_core.messages import (
+    BaseMessage,
+)
+from dotenv import load_dotenv
+import os
+load_dotenv()
+
+_THREAD_RETRIEVERS: Dict[str, Any] = {}
+_THREAD_METADATA: Dict[str, Any] = {}
+
+def _get_retriever(thread_id: Optional[str]):
+    """Fetch the retriever for a thread if available"""
+    if thread_id and thread_id in _THREAD_RETRIEVERS:
+        return _THREAD_RETRIEVERS[thread_id]
+    return None
+
+
+def ingest_pdf(file_bytes: bytes, thread_id: str, filename: Optional[str] = None) -> dict:
+    """
+    Build a FAISS retriever for the uploaded PDF and store it for the thread.
+
+    Returns a summary that can be surfaced in the UI.
+    """
+    if not file_bytes:
+        raise ValueError("No bytes received for ingestion")
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tempFile:
+        tempFile.write(file_bytes)
+        tempPath = tempFile.name
+
+    try:
+        # ****************** RAG *******************************
+
+        #* Load document
+        loader = PyPDFLoader(tempPath)
+        docs = loader.load()
+
+        #* Split document
+        splitter = RecursiveCharacterTextSplitter(
+            chunk_size=1000,
+            chunk_overlap=150
+        )
+        splits = splitter.split_documents(docs)
+
+        if not splits:
+            raise ValueError("No extractable text found in the PDF")
+
+        #* Generate embeddings
+        embeddings = HuggingFaceEmbeddings(
+            model_name="sentence-transformers/all-MiniLM-L6-v2"
+        )
+
+        #* Create vector store
+        vectorStore = FAISS.from_documents(splits, embeddings)
+
+        #* Create retriever
+        retriever = vectorStore.as_retriever(
+            search_type="similarity",
+            search_kwargs={"k": 4}
+        )
+
+        _THREAD_RETRIEVERS[str(thread_id)] = retriever
+
+        _THREAD_METADATA[str(thread_id)] = {
+            "filename": filename or os.path.basename(tempPath),
+            "documents": len(docs),
+            "chunks": len(splits)
+        }
+
+        return _THREAD_METADATA[str(thread_id)]
+
+    finally:
+        try:
+            os.remove(tempPath)
+        except OSError:
+            pass
+
+
+#* async loop for BE Task
+_ASYNC_LOOP = asyncio.new_event_loop()
+_ASYNC_THREAD = threading.Thread(target=_ASYNC_LOOP.run_forever, daemon=True)
+_ASYNC_THREAD.start()
+
+
+def _submit_async(coro):
+    return asyncio.run_coroutine_threadsafe(coro, _ASYNC_LOOP)
+
+def run_async(coro):
+    return _submit_async(coro).result()
+
+def submit_async_task(coro):
+    """Schedule a coroutine on the backend event loop"""
+    return _submit_async(coro)
+
+#* MCP client
+#* Paths and commands come from the environment so the same code runs locally and in the container.
+APP_DIR = Path(__file__).resolve().parent
+MCP_SANDBOX_DIR = Path(os.getenv("MCP_SANDBOX_DIR", APP_DIR / "sandbox"))
+MCP_SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _stdio_server(binary: str, fallback_cmd: str, fallback_args: list[str], extra_args: list[str] | None = None):
+    """Prefer a pre-installed server binary, else run it through uvx/npx; skip it if neither exists."""
+    extra_args = extra_args or []
+    if shutil.which(binary):
+        return {"transport": "stdio", "command": binary, "args": extra_args}
+    if shutil.which(fallback_cmd):
+        return {"transport": "stdio", "command": fallback_cmd, "args": [*fallback_args, *extra_args]}
+    print(f"[MCP] skipping '{binary}': neither it nor '{fallback_cmd}' is installed")
+    return None
+
+
+_mcp_servers = {
+    "deepwiki": {
+        "transport": "streamable_http",
+        "url": "https://mcp.deepwiki.com/mcp",
+    },
+    "fetch": _stdio_server("mcp-server-fetch", "uvx", ["mcp-server-fetch"]),
+    "time": _stdio_server("mcp-server-time", "uvx", ["mcp-server-time"]),
+    "filesystem": _stdio_server(
+        "mcp-server-filesystem", "npx", ["-y", "@modelcontextprotocol/server-filesystem"],
+        [str(MCP_SANDBOX_DIR)],
+    ),
+}
+client = MultiServerMCPClient({name: cfg for name, cfg in _mcp_servers.items() if cfg})
+
+#* RAG tool
+@tool
+def ragTool(query: str, config: RunnableConfig) -> dict:
+    """
+    Retrieve relevant information from the PDF document uploaded to this chat.
+    Only pass the search query; the chat thread is resolved automatically.
+    """
+    thread_id = str((config or {}).get("configurable", {}).get("thread_id", ""))
+    retriever = _get_retriever(thread_id)
+    if retriever is None:
+        return {
+            "error": "no document index for this chat upload a PDF document first",
+            "query": query
+        }
+    
+    result = retriever.invoke(query)
+    context = [doc.page_content for doc in result]
+    metadata = [doc.metadata for doc in result]
+
+    return {
+        "query": query,
+        "context": context,
+        "metadata": metadata,
+        "sourcefile": _THREAD_METADATA.get(str(thread_id), {}).get("filename")
+    }
+
+@tool 
+def calculate(num1:float, num2:float, operator:str) -> dict:
+    """
+    Perform a basic arithmetic operations on two numbers.
+    supported operators add, sub, mul, div
+    """
+    try:
+        if operator == "add":
+            result = num1 + num2
+        elif operator == "sub":
+            result = num1 - num2
+        elif operator == "mul":
+            result = num1 * num2
+        elif operator == "div":
+            if num2 == 0: 
+                return {"error": "Division by zero is not allowed"} 
+            result = num1/num2
+        else:
+            return {"error": f"Unsupported operator '{operator}'"}
+        
+        return {"num1": num1, "num2": num2, "operator": operator, "result": result}
+    except Exception as e:
+        return {"error": str(e)}
+
+@tool
+def get_weather_data(city: str) -> dict | str:
+  """
+  This function fetches the current weather data for a given city
+  """
+  # Open-Meteo: free, no API key. Step 1: geocode the city name.
+  geo = requests.get(
+    "https://geocoding-api.open-meteo.com/v1/search",
+    params={"name": city, "count": 1},
+    timeout=15,
+  ).json()
+  if not geo.get("results"):
+    return f"Could not find a location named '{city}'"
+  place = geo["results"][0]
+
+  # Step 2: fetch current conditions for those coordinates.
+  weather = requests.get(
+    "https://api.open-meteo.com/v1/forecast",
+    params={
+      "latitude": place["latitude"],
+      "longitude": place["longitude"],
+      "current": "temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code",
+    },
+    timeout=15,
+  ).json()
+  return {"location": f"{place['name']}, {place.get('country', '')}", **weather["current"], "units": weather["current_units"]}
+
+@tool
+def bookMovieTicket(movie_name:str, no_of_tickers:int) -> dict:
+    """
+    Simulate the ticket booking of movie name, and the number of seats to be booked.
+    HUMAN IN LOOP
+    Before booking the ticket, this function call will interrupt and wait for human response 
+    for movie name and number of seats
+    """
+    userInput= interrupt(f"booking {no_of_tickers} tickets for the movie {movie_name}? (yes/no)")
+    
+    if(isinstance(userInput, str) and userInput.lower() == "yes"):
+        return {
+            "status":"success",
+            "message": f"{no_of_tickers} tickets are booked for the movie {movie_name}",
+            "movie": movie_name,
+            "No of Tickets": no_of_tickers
+        }
+    else: 
+        return {
+            "status":"rejected",
+            "message": f"Booking tickets for the movie {movie_name} is declined",
+            "movie": movie_name,
+            "No of Tickets": no_of_tickers
+        }
+
+def loadMcpTool() -> list[BaseTool]:
+    """Load tools server by server so one unreachable server doesn't drop the others."""
+    tools: list[BaseTool] = []
+    for name in client.connections:
+        try:
+            tools.extend(run_async(client.get_tools(server_name=name)))
+        except BaseException as e:
+            errs = getattr(e, "exceptions", [e])
+            print(f"[MCP] failed to load '{name}' tools: {[str(x) for x in errs]}")
+    return tools
+
+class ChatState(TypedDict):
+    messages: Annotated[list[BaseMessage], add_messages]
+    summary: str
+
+# Configure according to the selected model's documented context limit.
+CONTEXT_TOKEN_LIMIT = int(
+    os.getenv("MODEL_CONTEXT_TOKEN_LIMIT", "32000")
+)
+
+SUMMARY_THRESHOLD = 0.75
+RECENT_MESSAGE_COUNT = 10
+
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+model = ChatGoogleGenerativeAI(google_api_key=os.getenv("GOOGLE_API_KEY"), model=GEMINI_MODEL, temperature=0.7)
+summaryModel = ChatGoogleGenerativeAI(
+    google_api_key=os.getenv("GOOGLE_API_KEY"),
+    model=GEMINI_MODEL,
+    temperature=0
+)
+
+
+#* Google Search tool: Gemini's built-in search grounding runs server-side.
+#* Wrapped as a function tool via a separate model so it can coexist with other function tools.
+searchModel = ChatGoogleGenerativeAI(google_api_key=os.getenv("GOOGLE_API_KEY"), model=GEMINI_MODEL, temperature=0).bind_tools([{"google_search": {}}])
+
+@tool
+def google_search(query: str) -> dict:
+    """
+    Search Google for up-to-date information (news, current events, recent facts).
+    Use this when the answer may not be in the model's knowledge or in the PDF.
+    """
+    try:
+        response = searchModel.invoke(f"Search the web and answer concisely with key facts: {query}")
+        grounding = (response.response_metadata or {}).get("grounding_metadata", {}) or {}
+        sources = [
+            {"title": c.get("web", {}).get("title"), "url": c.get("web", {}).get("uri")}
+            for c in grounding.get("grounding_chunks", [])
+        ]
+        return {"query": query, "answer": response.text, "sources": sources}
+    except Exception as e:
+        return {"error": str(e)}
+
+clientTools = loadMcpTool()
+agentTools = [get_weather_data, calculate, google_search, ragTool, bookMovieTicket, *clientTools]
+
+#* Integrating tools to llm model
+modelWithTools = model.bind_tools(agentTools) if agentTools else model
+
+#* Nodes
+# async def chat_node(state: ChatState) -> ChatState:
+#     message = state.get("messages")
+#     #* used LLM Model with tools
+#     response = await modelWithTools.ainvoke(message)
+#     return {"messages": [response]}
+
+async def chat_node(state: ChatState) -> ChatState:
+
+    messages = state.get("messages", [])
+    summary = state.get("summary", "")
+
+    system_message = SystemMessage(content=f"""
+    You are a helpful AI assistant.
+
+    Use the following conversation summary as historical context.
+    Continue the conversation naturally.
+
+    Previous conversation summary:
+    {summary or "No previous conversation summary."}
+
+    Do not assume that summarized information is more important
+    than the user's latest instructions.
+    """)
+
+    response = await modelWithTools.ainvoke(
+        [system_message, *messages]
+    )
+
+    return {"messages": [response]}
+
+# async def prepareMessageSummary(state: ChatState) -> ChatState:
+#     """
+#     Prepare a summary of the chat messages to reduce context size.
+#     This is a placeholder implementation; you may want to implement a more sophisticated summarization strategy.
+#     """
+#     messages = state.get("messages", [])
+#     # For simplicity, we will just concatenate the last 5 messages into a summary
+#     summary = " ".join([msg.text if hasattr(msg, "text") else str(msg.content) for msg in messages[-5:]])
+#     return {"messages": [{"type": "summary", "content": summary}]}
+
+# async def ReduceContext(state: ChatState):
+#     """
+#     Reduce the context of the chat state to fit within the model's token limit.
+#     This is a placeholder implementation; you may want to implement a more sophisticated context reduction strategy.
+#     """
+#     messages = state.get("messages", [])
+#     # For simplicity, we will just keep the last 5 messages
+#     reduced_messages = messages[-5:]
+#     return {"messages": reduced_messages}
+
+async def countConversationTokens(messages, summary=""):
+    """
+    Count the number of tokens in the conversation, including the summary.
+    This is a placeholder implementation; you may want to implement a more accurate token counting strategy.
+    """
+    conversation = f"""
+    Existing summary:
+    {summary}
+
+    Conversation:
+    {messages}
+    """
+
+    return model.get_num_tokens(conversation)
+
+async def manage_context(state: ChatState) -> dict:
+    messages = state.get("messages", [])
+    previous_summary = state.get("summary", "")
+
+    if not messages:
+        return {}
+
+    # Check current token usage
+    token_count = await countConversationTokens(
+        messages,
+        previous_summary
+    )
+
+    threshold = int(
+        CONTEXT_TOKEN_LIMIT * SUMMARY_THRESHOLD
+    )
+
+    # No summarization required
+    if token_count < threshold:
+        return {}
+
+    print(
+        f"Context limit approaching: "
+        f"{token_count}/{CONTEXT_TOKEN_LIMIT}"
+    )
+
+    # Preserve the latest messages
+    recent_start = max(
+        0,
+        len(messages) - RECENT_MESSAGE_COUNT
+    )
+
+    # Keep recent context starting at a user-message boundary
+    while (
+        recent_start < len(messages)
+        and not isinstance(messages[recent_start], HumanMessage)
+    ):
+        recent_start += 1
+
+    # Nothing safe to move into the summary
+    if recent_start == 0 or recent_start >= len(messages):
+        return {}
+
+    old_messages = messages[:recent_start]
+    recent_messages = messages[recent_start:]
+
+    # Generate a rolling summary
+    summary_response = await summaryModel.ainvoke([
+        SystemMessage(content="""
+        You are a conversation summarization assistant.
+
+        Summarize the conversation while preserving:
+
+        1. Important user requirements and preferences.
+        2. Technical decisions and implementation details.
+        3. Important facts, names and configurations.
+        4. Unresolved issues and pending tasks.
+        5. Important tool results and their outcomes.
+
+        Remove repetitive information and unnecessary details.
+
+        The summary will be used as context for future conversations.
+        Do not invent information.
+        """),
+
+        HumanMessage(content=f"""
+        Previous summary:
+        {previous_summary or "No previous summary."}
+
+        Older conversation messages:
+        {old_messages}
+
+        Create an updated consolidated summary.
+        """)
+    ])
+
+    updated_summary = summary_response.content if isinstance(summary_response.content, str) else str(summary_response.content)
+
+    print("Conversation summarized successfully.")
+
+    # Remove older messages from the checkpoint state
+    # while retaining the latest messages.
+    return {
+        "summary": updated_summary,
+        "messages": [
+            RemoveMessage(id=REMOVE_ALL_MESSAGES),
+            *recent_messages
+        ]
+    }
+
+# async def checkForSummary(state: ChatState) -> bool:
+#     """
+#     Check if the chat state needs to be summarized.
+#     We will summarize the chat if token count exceeds a certain threshold (e.g., 100 messages).
+#     and feed the summary back to the model to reduce context size.
+#     also we'll update the data in the database with the summary and remove the old messages from the state.
+#     """
+#     messages = state.get("messages", [])
+#     if len(messages) > 100:
+#         return True
+#     return False
+
+#* Tools node
+toolNode = ToolNode(agentTools)
+
+
+# checkpointer = MemorySaver()
+# checkpointer = SqliteSaver(conn=conn)
+graph = StateGraph(ChatState)
+
+# Nodes
+graph.add_node("manage_context", manage_context)
+graph.add_node("chat_node", chat_node)
+graph.add_node("tools", toolNode)
+
+# Edges
+graph.add_edge(START, "manage_context")
+graph.add_edge("manage_context", "chat_node")
+
+graph.add_conditional_edges(
+    "chat_node",
+    tools_condition
+)
+
+graph.add_edge("tools", "chat_node")
+
+async def _init_checkpointer():
+    db_path = Path(os.getenv("CHECKPOINT_DB_PATH", "chatbot.db"))
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = await aiosqlite.connect(database=str(db_path), check_same_thread=False)
+    return AsyncSqliteSaver(conn)
+
+# Checkpointer
+checkpointer = run_async(_init_checkpointer())
+
+chatbot = graph.compile(checkpointer=checkpointer)
+
+
+
+async def _getChatHistory():
+    all_checkpoints = {}
+
+    async for checkpoint in checkpointer.alist(None):
+        thread_id = checkpoint.config["configurable"]["thread_id"]
+
+        if thread_id not in all_checkpoints:
+            messages = checkpoint.checkpoint["channel_values"].get("messages", [])
+
+            visible_messages = [
+                m for m in messages
+                if isinstance(m, (HumanMessage, AIMessage))
+                and not isinstance(m, SystemMessage)
+            ]
+
+            if visible_messages:
+                first_message = visible_messages[0]
+                content = first_message.content
+
+                all_checkpoints[thread_id] = {
+                    "thread_id": thread_id,
+                    "msg": content if isinstance(content, str) else str(content)
+                }
+
+    return list(all_checkpoints.values())
+
+# async def _getChatHistory():
+#     all_checkpoints = {}
+#     async for checkpoint in checkpointer.alist(None):
+#         thread_id = checkpoint.config["configurable"]["thread_id"]
+
+#         if thread_id not in all_checkpoints:
+#             messages = checkpoint.checkpoint["channel_values"].get("messages", [])
+
+#             if messages:
+#                 msg_content = messages[0].content
+#                 msg_text = msg_content if isinstance(msg_content, str) else str(msg_content)
+#                 all_checkpoints[thread_id] = {
+#                     "thread_id": thread_id,
+#                     "msg": msg_text
+#                 }
+#     return list(all_checkpoints.values())
+
+def _retrieveChatHistory():
+    return run_async(_getChatHistory())
+
+async def _getConversation(thread_id):
+    state = await chatbot.aget_state(config={"configurable": {"thread_id": thread_id}})
+    return state.values.get("messages", [])
+
+def _retrieveConversation(thread_id):
+    return run_async(_getConversation(thread_id))
+
+async def _getPendingInterrupt(thread_id):
+    state = await chatbot.aget_state(config={"configurable": {"thread_id": thread_id}})
+    for task in state.tasks:
+        for itr in task.interrupts:
+            return itr.value
+    return None
+
+def get_pending_interrupt(thread_id):
+    """Return the prompt of an unresolved interrupt for this thread, or None"""
+    return run_async(_getPendingInterrupt(thread_id))
+
+def thread_has_document(thread_id: str) -> bool:
+    return str(thread_id) in _THREAD_RETRIEVERS
+
+def thread_document_metadata(thread_id: str) -> dict:
+    return _THREAD_METADATA.get(str(thread_id), {})
+
+def deleteConversation(thread_id: str) -> None:
+    """Delete all checkpoints for a thread and drop its in-memory PDF index"""
+    run_async(checkpointer.adelete_thread(str(thread_id)))
+    _THREAD_RETRIEVERS.pop(str(thread_id), None)
+    _THREAD_METADATA.pop(str(thread_id), None)

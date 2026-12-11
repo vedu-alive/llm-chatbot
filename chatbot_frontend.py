@@ -1,0 +1,346 @@
+import streamlit as st
+import queue
+from chatbot_backend import chatbot, _retrieveChatHistory, _retrieveConversation, submit_async_task, ingest_pdf, thread_document_metadata, get_pending_interrupt, deleteConversation
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, AIMessageChunk
+from langgraph.types import Command
+import uuid
+import os
+import html
+
+#* Public demo mode: each browser session sees only its own chats, and messages per session are capped
+#* so visitors can't exhaust the API quota. Off by default for local use; the Dockerfile turns it on.
+DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() in ("1", "true", "yes")
+MAX_MESSAGES_PER_SESSION = int(os.getenv("MAX_MESSAGES_PER_SESSION", "25"))
+# first_three_str = " ".join(text.split()[:3])
+############################################ * CSS ##############################################
+
+
+st.markdown("""
+<style>
+/* Sidebar conversation cards */
+div[data-testid="stSidebar"] div[data-testid="stVerticalBlockBorderWrapper"] {
+    border: 1px solid rgba(128, 128, 128, 0.18);
+    border-radius: 12px;
+    margin-bottom: 6px;
+    transition: all 0.2s ease;
+}
+
+div[data-testid="stSidebar"] div[data-testid="stVerticalBlockBorderWrapper"]:hover {
+    border-color: rgba(128, 128, 128, 0.5);
+}
+
+/* Compact card spacing */
+div[data-testid="stSidebar"] div[data-testid="stVerticalBlockBorderWrapper"] 
+div[data-testid="stVerticalBlock"] {
+    gap: 6px;
+}
+
+/* Open chat button */
+div[data-testid="stSidebar"] button[kind="secondary"] {
+    border: none;
+    background: transparent;
+    text-align: left;
+}
+
+/* Delete button */
+div[data-testid="stSidebar"] button {
+    border-radius: 8px;
+}
+
+/* Conversation title */
+.chat-title {
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.4;
+}
+
+/* Message preview */
+.chat-preview {
+    font-size: 12px;
+    opacity: 0.65;
+    line-height: 1.4;
+}
+</style>
+""", unsafe_allow_html=True)
+
+
+############################################ * CSS ##############################################
+
+############################################ * Utilities ##############################################
+def generateThreadId():
+    return str(uuid.uuid4())
+
+def addChatThread(thread_id, msg):
+    chat_threads = st.session_state.setdefault('chat_threads', [])
+    for thread in chat_threads:
+        if thread['thread_id'] == thread_id:
+            thread['msg'] = msg
+            return
+    chat_threads.append({"thread_id": thread_id, "msg": msg})
+
+def resetChat():
+    thread_id = generateThreadId()
+    st.session_state['thread_id'] = thread_id
+    st.session_state['message_history'] = []
+
+def extractText(content):
+    """Return only the text from message content (str or list of content blocks like Gemini's)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict) and block.get("type") == "text":
+                parts.append(block.get("text", ""))
+        return "".join(parts)
+    return ""
+
+def loadConversation(thread_id):
+    if(thread_id): 
+        return _retrieveConversation(thread_id)
+    return []
+
+############################################ * Session setup ##############################################
+
+if "message_history" not in st.session_state:
+    st.session_state['message_history'] = []
+
+if "thread_id" not in st.session_state:
+    st.session_state['thread_id'] = generateThreadId()
+
+if "chat_threads" not in st.session_state:
+    st.session_state['chat_threads'] = [] if DEMO_MODE else _retrieveChatHistory()
+
+if "messages_sent" not in st.session_state:
+    st.session_state["messages_sent"] = 0
+
+if "ingested_docs" not in st.session_state:
+    st.session_state["ingested_docs"] = {}
+
+thread_key = str(st.session_state["thread_id"])
+thread_docs = st.session_state["ingested_docs"].setdefault(thread_key, {})
+selected_thread = None
+
+CONFIG = {
+    "configurable": {"thread_id": st.session_state['thread_id']},
+    "metadata": {"thread_id": st.session_state['thread_id']},
+    "run_name": "chat_turn"
+    }
+
+############################################ * Sidebar UI ##############################################
+
+st.sidebar.title("LangGraph Chatbot")
+
+if st.sidebar.button("➕ New Chat", key="new_chat"):
+    resetChat()
+    st.rerun()
+
+#* Upload Pdf
+if thread_docs:
+    latest_doc = list(thread_docs.values())[-1]
+    st.sidebar.success(
+        f"Using `{latest_doc.get('filename')}` "
+        f"({latest_doc.get('chunks')} chunks from {latest_doc.get('documents')} pages)"
+    )
+else:
+    st.sidebar.info("No PDF indexed yet.")
+
+uploaded_pdf = st.sidebar.file_uploader("Upload a PDF for this chat", type=["pdf"])
+
+if uploaded_pdf:
+    if uploaded_pdf.name in thread_docs:
+        st.sidebar.info(f"`{uploaded_pdf.name}` already processed for this chat.")
+    else:
+        with st.sidebar.status("Indexing PDF…", expanded=True) as status_box:
+            summary = ingest_pdf(
+                uploaded_pdf.getvalue(),
+                thread_id=thread_key,
+                filename=uploaded_pdf.name,
+            )
+            thread_docs[uploaded_pdf.name] = summary
+            status_box.update(label="✅ PDF indexed", state="complete", expanded=False)
+    
+st.sidebar.header("💬 My Conversations")
+
+active_thread_id = st.session_state.get("thread_id")
+
+for thread in st.session_state["chat_threads"]:
+
+    thread_id = thread["thread_id"]
+    msg = str(thread["msg"] or "")
+
+    words = msg.split()
+    title = " ".join(words[:5])
+    if len(words) > 5:
+        title += "..."
+
+    title = title or "New chat"
+
+    # Message preview
+    preview = msg[:65] + "..." if len(msg) > 65 else msg
+    preview = preview or "No messages yet"
+
+    is_active = thread_id == active_thread_id
+
+    with st.sidebar.container(border=True):
+
+        # Active conversation indicator
+        if is_active:
+            st.markdown("🟢 **Active conversation**")
+
+        st.markdown(
+            f'<div class="chat-title">{html.escape(title)}</div>',
+            unsafe_allow_html=True
+        )
+
+        st.markdown(
+            f'<div class="chat-preview">{html.escape(preview)}</div>',
+            unsafe_allow_html=True
+        )
+
+        col1, col2 = st.columns([3.5, 1])
+
+        # Open chat
+        with col1:
+            button_label = "● Open chat" if is_active else "Open chat"
+
+            if st.button(
+                button_label,
+                key=f"open_{thread_id}",
+                use_container_width=True
+            ):
+                st.session_state["thread_id"] = thread_id
+
+                messages = loadConversation(thread_id)
+
+                st.session_state["message_history"] = [
+                    {
+                        "role": "user" if isinstance(m, HumanMessage) else "assistant",
+                        "content": text,
+                    }
+                    for m in messages
+                    if isinstance(m, (HumanMessage, AIMessage))
+                    and (text := extractText(m.content))
+                ]
+
+                st.rerun()
+
+        # Delete chat
+        with col2:
+            if st.button(
+                "🗑️",
+                use_container_width=True,
+                key=f"delete_{thread_id}"
+                ):
+                deleteConversation(thread_id)
+
+                st.session_state["chat_threads"] = [
+                    t for t in st.session_state["chat_threads"]
+                    if t["thread_id"] != thread_id
+                ]
+
+                if st.session_state.get("thread_id") == thread_id:
+                    st.session_state["thread_id"] = generateThreadId()
+                    st.session_state["message_history"] = []
+
+                st.rerun()
+
+############################################ * Main UI #################################################
+
+for msg in st.session_state['message_history']:
+    with st.chat_message(msg['role']):
+        st.markdown(msg['content'])
+
+#* Pending human-in-the-loop interrupt for the active thread (survives reruns / thread switches)
+pending_interrupt = get_pending_interrupt(st.session_state['thread_id'])
+if pending_interrupt is not None:
+    with st.chat_message("assistant"):
+        st.warning(f"⏸️ Confirmation required: {pending_interrupt}")
+
+limit_reached = DEMO_MODE and st.session_state["messages_sent"] >= MAX_MESSAGES_PER_SESSION
+if limit_reached:
+    st.info(f"Demo limit of {MAX_MESSAGES_PER_SESSION} messages reached for this session. Refresh the page to start over.")
+
+user_input = st.chat_input(
+    "Type yes or no to continue..." if pending_interrupt is not None else "Type here...",
+    disabled=limit_reached,
+)
+
+if(user_input):
+    st.session_state["messages_sent"] += 1
+    st.session_state['message_history'].append({"role": "user", "content": user_input})
+    with st.chat_message("user"):
+        st.text(user_input)
+    addChatThread(thread_id=st.session_state['thread_id'], msg=user_input)
+
+    #* Resume the paused graph with the user's decision, otherwise start a normal turn
+    if pending_interrupt is not None:
+        graph_input = Command(resume=user_input.strip().lower())
+    else:
+        graph_input = {"messages": [HumanMessage(content=user_input)]}
+
+    # response = chatbot.invoke({ "messages": [HumanMessage(content=user_input)]}, config=CONFIG)
+    # ai_message_generator = response['messages'][-1].text
+    # st.session_state['message_history'].append({"role": "assistant", "content": ai_message})
+    with st.chat_message("assistant"):
+        eventQueue: queue.Queue = queue.Queue()
+
+        async def runStream():
+            try:
+                async for message_chunk, metadata in chatbot.astream(
+                    graph_input,
+                    config=CONFIG,
+                    stream_mode="messages"):
+                    eventQueue.put((message_chunk, metadata))
+            except Exception as exc:
+                eventQueue.put(("error", exc))
+            finally:
+                eventQueue.put(None)
+
+        submit_async_task(runStream())
+
+
+        def ai_only_stream():
+            while True:
+                item = eventQueue.get()
+
+                if item is None:
+                    break
+
+                chunk, metadata = item
+
+                if chunk == "error":
+                    yield f"\n[Error: {metadata}]"
+                    break
+
+                if not metadata or metadata.get("langgraph_node") != "chat_node":
+                    continue
+
+                if isinstance(chunk, AIMessageChunk):
+                    content = chunk.content
+
+                    if isinstance(content, str) and content:
+                        yield content
+
+                    elif isinstance(content, list):
+                        for block in content:
+                            if isinstance(block, dict) and block.get("type") == "text":
+                                yield block.get("text", "")
+
+        ai_message = st.write_stream(ai_only_stream())
+
+    if ai_message:
+        st.session_state['message_history'].append({"role": "assistant", "content": ai_message})
+
+    #* If the run paused on a new interrupt, rerun so the prompt is rendered
+    if get_pending_interrupt(st.session_state['thread_id']) is not None:
+        st.rerun()
+
+    doc_meta = thread_document_metadata(thread_key)
+    if doc_meta:
+        st.caption(
+            f"Document indexed: {doc_meta.get('filename')} "
+            f"(chunks: {doc_meta.get('chunks')}, pages: {doc_meta.get('documents')})"
+        )

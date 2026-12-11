@@ -1,0 +1,11 @@
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+data/
+sandbox/
+__pycache__/
+.git/
+.github/
+*.ipynb

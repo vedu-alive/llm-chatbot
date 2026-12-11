@@ -1,10 +1,29 @@
 import streamlit as st
 import queue
+import os
+
+#* Streamlit Cloud secrets -> environment variables, before the backend reads them
+try:
+    for _key, _value in st.secrets.items():
+        if isinstance(_value, (str, int, float, bool)):
+            os.environ.setdefault(_key, str(_value).strip())
+except Exception:
+    pass  # no secrets.toml locally: .env is used instead
+
+from dotenv import load_dotenv
+load_dotenv()
+
+if not (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")):
+    st.error(
+        "GOOGLE_API_KEY is not set. Add it as a top-level secret, e.g. `GOOGLE_API_KEY = \"your-key\"` "
+        "(on Streamlit Cloud: Manage app → Settings → Secrets), then reboot the app."
+    )
+    st.stop()
+
 from chatbot_backend import chatbot, _retrieveChatHistory, _retrieveConversation, submit_async_task, ingest_pdf, thread_document_metadata, get_pending_interrupt, deleteConversation
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, AIMessageChunk
 from langgraph.types import Command
 import uuid
-import os
 import html
 
 #* Public demo mode: each browser session sees only its own chats, and messages per session are capped

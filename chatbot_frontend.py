@@ -21,10 +21,12 @@ if not (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")):
     st.stop()
 
 from chatbot_backend import chatbot, _retrieveChatHistory, _retrieveConversation, submit_async_task, ingest_pdf, thread_document_metadata, get_pending_interrupt, deleteConversation
+import voice
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, AIMessageChunk
 from langgraph.types import Command
 import uuid
 import html
+import re
 
 #* Public demo mode: each browser session sees only its own chats, and messages per session are capped
 #* so visitors can't exhaust the API quota. Off by default for local use; the Dockerfile turns it on.
@@ -270,33 +272,65 @@ for thread in st.session_state["chat_threads"]:
 
 for msg in st.session_state['message_history']:
     with st.chat_message(msg['role']):
-        st.markdown(msg['content'])
+        st.markdown(("🎙️ " if msg.get("voice") else "") + msg['content'])
+        if msg.get("audio"):
+            st.audio(msg["audio"], format="audio/mp3")
 
 #* Pending human-in-the-loop interrupt for the active thread (survives reruns / thread switches)
 pending_interrupt = get_pending_interrupt(st.session_state['thread_id'])
+interrupt_slot = st.empty()  # cleared once the user answers
 if pending_interrupt is not None:
-    with st.chat_message("assistant"):
+    with interrupt_slot.container(), st.chat_message("assistant"):
         st.warning(f"⏸️ Confirmation required: {pending_interrupt}")
+        #* Voice turn that ended in a confirmation request: say it once
+        queued = st.session_state.pop("queued_speech", None)
+        if queued:
+            if queued["audio"]:
+                st.audio(queued["audio"], format="audio/mp3", autoplay=True)
+            else:
+                st.html(voice.browser_speech_html(queued["text"]), unsafe_allow_javascript=True)
 
 limit_reached = DEMO_MODE and st.session_state["messages_sent"] >= MAX_MESSAGES_PER_SESSION
 if limit_reached:
     st.info(f"Demo limit of {MAX_MESSAGES_PER_SESSION} messages reached for this session. Refresh the page to start over.")
 
-user_input = st.chat_input(
-    "Type yes or no to continue..." if pending_interrupt is not None else "Type here...",
+submitted = st.chat_input(
+    "Say or type yes or no to continue..." if pending_interrupt is not None else "Type here, or tap the mic to talk...",
     disabled=limit_reached,
+    accept_audio=True,
 )
+
+#* chat_input returns text plus an optional recording; a recording is transcribed with Gemini
+user_input = None
+is_voice = False
+if submitted:
+    recording = getattr(submitted, "audio", None)
+    typed = (getattr(submitted, "text", submitted) or "").strip()
+    if recording is not None:
+        is_voice = True
+        with st.spinner("Transcribing…"):
+            try:
+                user_input = voice.transcribe(recording.getvalue(), recording.type)
+            except Exception as exc:
+                st.error(f"Couldn't transcribe the recording: {exc}")
+        if not user_input and not typed:
+            st.warning("I couldn't hear anything in that recording. Please try again.")
+        user_input = " ".join(part for part in (typed, user_input) if part)
+    else:
+        user_input = typed
 
 if(user_input):
     st.session_state["messages_sent"] += 1
-    st.session_state['message_history'].append({"role": "user", "content": user_input})
+    st.session_state['message_history'].append({"role": "user", "content": user_input, "voice": is_voice})
     with st.chat_message("user"):
-        st.text(user_input)
+        st.text(("🎙️ " if is_voice else "") + user_input)
     addChatThread(thread_id=st.session_state['thread_id'], msg=user_input)
 
-    #* Resume the paused graph with the user's decision, otherwise start a normal turn
+    #* Resume the paused graph with the user's decision, otherwise start a normal turn.
+    #* Letters only, so a spoken "Yes." still counts as "yes".
     if pending_interrupt is not None:
-        graph_input = Command(resume=user_input.strip().lower())
+        interrupt_slot.empty()
+        graph_input = Command(resume=re.sub(r"[^a-z]", "", user_input.lower()))
     else:
         graph_input = {"messages": [HumanMessage(content=user_input)]}
 
@@ -350,11 +384,33 @@ if(user_input):
 
         ai_message = st.write_stream(ai_only_stream())
 
-    if ai_message:
-        st.session_state['message_history'].append({"role": "assistant", "content": ai_message})
+        #* If the run paused on a new interrupt, the page reruns below to show the prompt
+        new_interrupt = get_pending_interrupt(st.session_state['thread_id'])
+        will_rerun = new_interrupt is not None
 
-    #* If the run paused on a new interrupt, rerun so the prompt is rendered
-    if get_pending_interrupt(st.session_state['thread_id']) is not None:
+        #* Spoken in, spoken out: read the reply (and any confirmation question) aloud when the user talked
+        reply_audio = None
+        if is_voice:
+            parts = [voice.to_speech_text(ai_message)] if ai_message else []
+            if will_rerun:
+                parts.append(f"Please confirm: {new_interrupt}")
+            speech_text = " ".join(p for p in parts if p)
+            if speech_text:
+                with st.spinner("Generating voice reply…"):
+                    reply_audio = voice.synthesize(speech_text)
+                if will_rerun:
+                    #* played by the confirmation prompt after the rerun
+                    st.session_state["queued_speech"] = {"audio": reply_audio, "text": speech_text}
+                    reply_audio = None
+                elif reply_audio:
+                    st.audio(reply_audio, format="audio/mp3", autoplay=True)
+                else:
+                    st.html(voice.browser_speech_html(speech_text), unsafe_allow_javascript=True)
+
+    if ai_message:
+        st.session_state['message_history'].append({"role": "assistant", "content": ai_message, "audio": reply_audio})
+
+    if will_rerun:
         st.rerun()
 
     doc_meta = thread_document_metadata(thread_key)

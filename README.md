@@ -1,9 +1,11 @@
 # LangGraph Agent Chatbot
 
-A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI.
+A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI. Type or talk to it.
 
 ## Features
 
+- **Voice assistant**: tap the mic in the chat box. Gemini transcribes speech, the agent answers, and the reply is
+  spoken back with edge-tts (falls back to the browser's built-in speech). Works for confirmations too: say "yes" or "no".
 - **Tool-calling agent**: weather (Open-Meteo), calculator, Google Search grounding
 - **PDF Q&A (RAG)**: upload a PDF per chat, indexed with FAISS + Gemini embeddings
 - **MCP tools**: DeepWiki, fetch, time and a sandboxed filesystem via `langchain-mcp-adapters`
@@ -17,6 +19,12 @@ A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI.
 START → manage_context → chat_node ⇄ tools
                               ↓
                              END
+```
+
+Voice wraps the graph, so every tool, RAG and human-in-the-loop flow works by voice as well:
+
+```
+🎙️ mic → Gemini speech-to-text → LangGraph agent → edge-tts → 🔊
 ```
 
 ## Run locally
@@ -64,3 +72,5 @@ Chat history is stored in SQLite on the app's disk, so it resets when the app re
 | `CHECKPOINT_DB_PATH` | `chatbot.db` | SQLite checkpoint file |
 | `MCP_SANDBOX_DIR` | `./sandbox` | Directory exposed to the filesystem MCP server |
 | `EMBEDDING_MODEL` | `models/gemini-embedding-001` | Embeddings for PDF search |
+| `STT_MODEL` | `GEMINI_MODEL` | Gemini model used to transcribe speech |
+| `TTS_VOICE` | `en-US-AriaNeural` | edge-tts voice (`edge-tts --list-voices`) |

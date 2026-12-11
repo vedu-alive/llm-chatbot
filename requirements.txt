@@ -13,3 +13,5 @@ python-dotenv==1.2.4
 requests==2.34.2
 mcp-server-fetch
 mcp-server-time
+edge-tts==7.4.2
+google-genai>=3.5.0

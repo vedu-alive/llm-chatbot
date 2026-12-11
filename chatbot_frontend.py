@@ -176,8 +176,12 @@ thread_key = str(st.session_state["thread_id"])
 thread_docs = st.session_state["ingested_docs"].setdefault(thread_key, {})
 selected_thread = None
 
+if "session_id" not in st.session_state:
+    st.session_state["session_id"] = generateThreadId()
+
 CONFIG = {
-    "configurable": {"thread_id": st.session_state['thread_id']},
+    #* session_id lets the backend apply per-visitor limits (e.g. images per session)
+    "configurable": {"thread_id": st.session_state['thread_id'], "session_id": st.session_state["session_id"]},
     "metadata": {"thread_id": st.session_state['thread_id']},
     "run_name": "chat_turn"
     }

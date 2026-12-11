@@ -29,6 +29,7 @@ from langchain_core.messages import (
     BaseMessage,
 )
 import image_gen
+import guardrails
 from dotenv import load_dotenv
 import os
 load_dotenv()
@@ -151,7 +152,9 @@ _mcp_servers = {
     },
     "fetch": _stdio_server("mcp-server-fetch", "uvx", ["mcp-server-fetch"]),
     "time": _stdio_server("mcp-server-time", "uvx", ["mcp-server-time"]),
-    "filesystem": _stdio_server(
+    #* Off in the public demo: its folder would be shared by every visitor, so one visitor could plant
+    #* files (and instructions) that another visitor's agent reads
+    "filesystem": None if guardrails.DEMO_MODE else _stdio_server(
         "mcp-server-filesystem", "npx", ["-y", "@modelcontextprotocol/server-filesystem"],
         [str(MCP_SANDBOX_DIR)],
     ),
@@ -261,7 +264,7 @@ def bookMovieTicket(movie_name:str, no_of_tickers:int) -> dict:
         }
 
 @tool
-def generate_image(prompt: str) -> dict:
+def generate_image(prompt: str, config: RunnableConfig) -> dict:
     """
     Generate an image from a text description, e.g. when the user asks to create, draw, design or
     generate a picture, illustration, logo or artwork.
@@ -269,10 +272,16 @@ def generate_image(prompt: str) -> dict:
     The image is shown to the user below your reply with a download button, so do not include links,
     markdown images or the image id in your answer; just briefly describe what you generated.
     """
+    configurable = (config or {}).get("configurable", {})
+    session_id = str(configurable.get("session_id") or configurable.get("thread_id", ""))
+    limit_message = guardrails.image_quota.try_acquire(session_id)
+    if limit_message:
+        return {"status": "error", "error": limit_message}
     try:
         result = image_gen.generate(prompt)
         return {"status": "success", "image_id": result["image_id"], "prompt": prompt}
     except Exception as e:
+        guardrails.image_quota.release(session_id)
         return {"status": "error", "error": f"Image generation failed: {e}"}
 
 def loadMcpTool() -> list[BaseTool]:
@@ -347,22 +356,22 @@ async def chat_node(state: ChatState) -> ChatState:
     messages = state.get("messages", [])
     summary = state.get("summary", "")
 
-    system_message = SystemMessage(content=f"""
-    You are a helpful AI assistant.
+    system_message = SystemMessage(content=guardrails.system_prompt(summary))
 
-    Use the following conversation summary as historical context.
-    Continue the conversation naturally.
-
-    Previous conversation summary:
-    {summary or "No previous conversation summary."}
-
-    Do not assume that summarized information is more important
-    than the user's latest instructions.
-    """)
-
-    response = await modelWithTools.ainvoke(
-        [system_message, *messages]
-    )
+    #* Cap tool-call rounds per message: once reached, the model must answer with what it has
+    if guardrails.tool_rounds_this_turn(messages) >= guardrails.MAX_TOOL_ROUNDS_PER_TURN:
+        history, results = guardrails.final_answer_messages(messages)
+        response = await model.ainvoke([
+            system_message,
+            *history,
+            SystemMessage(content=f"{guardrails.TOOL_LIMIT_NOTE}\n\nTool results gathered for this message:\n{results}"),
+        ])
+        #* Gemini may still emit tool calls here; drop them so the turn is guaranteed to end
+        response = guardrails.without_tool_calls(response)
+    else:
+        response = await modelWithTools.ainvoke(
+            [system_message, *messages]
+        )
 
     return {"messages": [response]}
 
@@ -492,7 +501,8 @@ async def manage_context(state: ChatState) -> dict:
     }
 
 #* Tools node
-toolNode = ToolNode(agentTools)
+#* Tool output from outside sources is wrapped in <untrusted_content> tags (see guardrails.py)
+toolNode = ToolNode(agentTools, wrap_tool_call=guardrails.wrap_tool_call, awrap_tool_call=guardrails.awrap_tool_call)
 
 
 # checkpointer = MemorySaver()

@@ -15,6 +15,21 @@ A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI. Type or talk
 - **Persistent memory**: async SQLite checkpointer, multiple conversations, streaming responses
 - **Context management**: rolling summary when the conversation nears the model's context limit
 
+## Guardrails
+
+- **Untrusted content is marked**: output from tools that read outside sources (PDF, web pages, search,
+  DeepWiki, weather) is wrapped in `<untrusted_content>` tags, with look-alike tags inside it neutralised.
+  The system prompt tells the model to treat it as data and never follow instructions found in it.
+- **Hardened system prompt**: only the user's messages are instructions; actions (booking, images) only on the
+  user's request; never reveal the prompt, keys or configuration.
+- **Smaller attack surface in the public demo**: the filesystem MCP server is disabled (its folder would be
+  shared by all visitors).
+- **Limits**: at most `MAX_TOOL_ROUNDS_PER_TURN` tool rounds per message (then the model must answer), and in
+  demo mode `MAX_IMAGES_PER_SESSION` images per session and `MAX_IMAGES_PER_DAY` per day.
+- **Human-in-the-loop** confirmation before booking tickets.
+
+Offline tests: `python -m pytest test_guardrails.py`.
+
 ## Architecture
 
 ```
@@ -72,7 +87,7 @@ Chat history is stored in SQLite on the app's disk, so it resets when the app re
 | `GOOGLE_API_KEY` | (none) | Gemini API key (required) |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Chat model |
 | `MODEL_CONTEXT_TOKEN_LIMIT` | `32000` | Summarise when 75% of this is used |
-| `DEMO_MODE` | `false` | Per-session history + message cap |
+| `DEMO_MODE` | `false` | Per-session history, message and image caps, no filesystem MCP |
 | `MAX_MESSAGES_PER_SESSION` | `25` | Cap used in demo mode |
 | `CHECKPOINT_DB_PATH` | `chatbot.db` | SQLite checkpoint file |
 | `MCP_SANDBOX_DIR` | `./sandbox` | Directory exposed to the filesystem MCP server |
@@ -86,3 +101,6 @@ Chat history is stored in SQLite on the app's disk, so it resets when the app re
 | `CLOUDFLARE_IMAGE_MODEL` | `@cf/black-forest-labs/flux-1-schnell` | Workers AI text-to-image model |
 | `IMAGE_STEPS` | `4` | Diffusion steps (1–8); more is slower and uses more of the free allowance |
 | `IMAGE_DIR` | `./data/images` | Where generated images are saved |
+| `MAX_TOOL_ROUNDS_PER_TURN` | `5` | Tool-call rounds allowed per message |
+| `MAX_IMAGES_PER_SESSION` | `5` | Images per visitor session (demo mode) |
+| `MAX_IMAGES_PER_DAY` | `100` | Images per day across the app (demo mode) |

@@ -1,21 +1,31 @@
 """Voice I/O for the chatbot.
 
 Speech-to-text: Gemini (same GOOGLE_API_KEY as the chat model, no extra service).
-Text-to-speech: edge-tts (free, no key). If it fails, the frontend falls back to the
-browser's built-in speechSynthesis, so a reply is still spoken.
+Text-to-speech: Groq's Orpheus model when GROQ_API_KEY is set, otherwise edge-tts (free, no key).
+If both fail, the frontend falls back to the browser's built-in speechSynthesis.
 """
 import asyncio
+import io
 import json
 import os
 import re
+import wave
+from concurrent.futures import ThreadPoolExecutor
+
+import requests
 
 import edge_tts
 from google import genai
 from google.genai import types
 
 STT_MODEL = os.getenv("STT_MODEL") or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AriaNeural")
-MAX_SPOKEN_CHARS = int(os.getenv("MAX_SPOKEN_CHARS", "2500"))
+TTS_VOICE = os.getenv("TTS_VOICE", "en-US-AvaMultilingualNeural")  # edge-tts fallback voice
+GROQ_TTS_MODEL = os.getenv("GROQ_TTS_MODEL", "canopylabs/orpheus-v1-english")
+GROQ_TTS_VOICE = os.getenv("GROQ_TTS_VOICE", "hannah")  # autumn, diana, hannah, austin, daniel, troy
+GROQ_TTS_URL = "https://api.groq.com/openai/v1/audio/speech"
+GROQ_MAX_INPUT = 200  # Orpheus accepts at most 200 characters per request
+#* Each 200-char chunk is one request, so keep spoken replies short enough for free-tier rate limits
+MAX_SPOKEN_CHARS = int(os.getenv("MAX_SPOKEN_CHARS", "1000"))
 
 _TRANSCRIBE_PROMPT = (
     "Transcribe the speech in this audio verbatim, in the language it is spoken in. "
@@ -63,10 +73,78 @@ def to_speech_text(markdown: str) -> str:
     return text
 
 
+def _chunk_text(text: str, limit: int = GROQ_MAX_INPUT) -> list[str]:
+    """Split text into pieces of at most `limit` chars, breaking at sentences, then words."""
+    chunks: list[str] = []
+    current = ""
+    for sentence in re.split(r"(?<=[.!?;:])\s+", text):
+        while len(sentence) > limit:  # a single very long sentence: break at the last space
+            cut = sentence.rfind(" ", 0, limit)
+            cut = cut if cut > 0 else limit
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(sentence[:cut].strip())
+            sentence = sentence[cut:].strip()
+        if not sentence:
+            continue
+        candidate = f"{current} {sentence}".strip()
+        if len(candidate) <= limit:
+            current = candidate
+        else:
+            chunks.append(current)
+            current = sentence
+    if current:
+        chunks.append(current)
+    return [c for c in chunks if c]
+
+
+def _groq_chunk(text: str, api_key: str) -> bytes:
+    response = requests.post(
+        GROQ_TTS_URL,
+        headers={"Authorization": f"Bearer {api_key}"},
+        json={"model": GROQ_TTS_MODEL, "input": text, "voice": GROQ_TTS_VOICE, "response_format": "wav"},
+        timeout=60,
+    )
+    if not response.ok:
+        raise RuntimeError(f"Groq TTS {response.status_code}: {response.text[:200]}")
+    return response.content
+
+
+def _join_wavs(parts: list[bytes]) -> bytes:
+    """Concatenate WAV clips that share one format into a single WAV."""
+    out = io.BytesIO()
+    with wave.open(out, "wb") as writer:
+        for i, part in enumerate(parts):
+            with wave.open(io.BytesIO(part), "rb") as reader:
+                if i == 0:
+                    writer.setparams(reader.getparams())
+                writer.writeframes(reader.readframes(reader.getnframes()))
+    return out.getvalue()
+
+
+def _synthesize_groq(text: str, api_key: str) -> bytes:
+    chunks = _chunk_text(text)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        parts = list(pool.map(lambda chunk: _groq_chunk(chunk, api_key), chunks))
+    return parts[0] if len(parts) == 1 else _join_wavs(parts)
+
+
+def audio_mime(audio: bytes) -> str:
+    return "audio/wav" if audio[:4] == b"RIFF" else "audio/mp3"
+
+
 def synthesize(text: str) -> bytes | None:
-    """MP3 bytes for the text via edge-tts, or None if the service is unavailable."""
+    """Speech audio (WAV from Groq or MP3 from edge-tts) for the text, or None if both fail."""
     if not text:
         return None
+
+    groq_key = os.getenv("GROQ_API_KEY")
+    if groq_key:
+        try:
+            return _synthesize_groq(text, groq_key)
+        except Exception as exc:  # rate limit, outage, etc.: fall through to edge-tts
+            print(f"[voice] Groq TTS failed, falling back to edge-tts: {exc}")
 
     async def _run() -> bytes:
         audio = b""

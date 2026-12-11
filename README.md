@@ -5,7 +5,7 @@ A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI. Type or talk
 ## Features
 
 - **Voice assistant**: tap the mic in the chat box. Gemini transcribes speech, the agent answers, and the reply is
-  spoken back with edge-tts (falls back to the browser's built-in speech). Works for confirmations too: say "yes" or "no".
+  spoken back with Groq's Orpheus TTS (falls back to edge-tts, then the browser's built-in speech). Works for confirmations too: say "yes" or "no".
 - **Tool-calling agent**: weather (Open-Meteo), calculator, Google Search grounding
 - **PDF Q&A (RAG)**: upload a PDF per chat, indexed with FAISS + Gemini embeddings
 - **MCP tools**: DeepWiki, fetch, time and a sandboxed filesystem via `langchain-mcp-adapters`
@@ -24,7 +24,7 @@ START → manage_context → chat_node ⇄ tools
 Voice wraps the graph, so every tool, RAG and human-in-the-loop flow works by voice as well:
 
 ```
-🎙️ mic → Gemini speech-to-text → LangGraph agent → edge-tts → 🔊
+🎙️ mic → Gemini speech-to-text → LangGraph agent → Groq Orpheus TTS → 🔊
 ```
 
 ## Run locally
@@ -52,6 +52,7 @@ docker run -p 7860:7860 -e GOOGLE_API_KEY=... llm-chatbot
 3. **Advanced settings** → Python **3.12**, and paste into **Secrets**:
    ```toml
    GOOGLE_API_KEY = "your-key"
+   GROQ_API_KEY = "your-groq-key"
    DEMO_MODE = "true"
    MAX_MESSAGES_PER_SESSION = "25"
    ```
@@ -73,4 +74,7 @@ Chat history is stored in SQLite on the app's disk, so it resets when the app re
 | `MCP_SANDBOX_DIR` | `./sandbox` | Directory exposed to the filesystem MCP server |
 | `EMBEDDING_MODEL` | `models/gemini-embedding-001` | Embeddings for PDF search |
 | `STT_MODEL` | `GEMINI_MODEL` | Gemini model used to transcribe speech |
-| `TTS_VOICE` | `en-US-AriaNeural` | edge-tts voice (`edge-tts --list-voices`) |
+| `GROQ_API_KEY` | (none) | Enables Groq Orpheus text-to-speech (free key at console.groq.com) |
+| `GROQ_TTS_VOICE` | `hannah` | `autumn`, `diana`, `hannah`, `austin`, `daniel`, `troy` |
+| `TTS_VOICE` | `en-US-AvaMultilingualNeural` | edge-tts fallback voice (`edge-tts --list-voices`) |
+| `MAX_SPOKEN_CHARS` | `1000` | Longer replies are trimmed when read aloud |

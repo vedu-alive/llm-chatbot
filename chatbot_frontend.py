@@ -274,7 +274,7 @@ for msg in st.session_state['message_history']:
     with st.chat_message(msg['role']):
         st.markdown(("🎙️ " if msg.get("voice") else "") + msg['content'])
         if msg.get("audio"):
-            st.audio(msg["audio"], format="audio/mp3")
+            st.audio(msg["audio"], format=voice.audio_mime(msg["audio"]))
 
 #* Pending human-in-the-loop interrupt for the active thread (survives reruns / thread switches)
 pending_interrupt = get_pending_interrupt(st.session_state['thread_id'])
@@ -286,7 +286,7 @@ if pending_interrupt is not None:
         queued = st.session_state.pop("queued_speech", None)
         if queued:
             if queued["audio"]:
-                st.audio(queued["audio"], format="audio/mp3", autoplay=True)
+                st.audio(queued["audio"], format=voice.audio_mime(queued["audio"]), autoplay=True)
             else:
                 st.html(voice.browser_speech_html(queued["text"]), unsafe_allow_javascript=True)
 
@@ -403,7 +403,7 @@ if(user_input):
                     st.session_state["queued_speech"] = {"audio": reply_audio, "text": speech_text}
                     reply_audio = None
                 elif reply_audio:
-                    st.audio(reply_audio, format="audio/mp3", autoplay=True)
+                    st.audio(reply_audio, format=voice.audio_mime(reply_audio), autoplay=True)
                 else:
                     st.html(voice.browser_speech_html(speech_text), unsafe_allow_javascript=True)
 

@@ -28,6 +28,7 @@ from langgraph.prebuilt import ToolNode, tools_condition
 from langchain_core.messages import (
     BaseMessage,
 )
+import image_gen
 from dotenv import load_dotenv
 import os
 load_dotenv()
@@ -259,6 +260,21 @@ def bookMovieTicket(movie_name:str, no_of_tickers:int) -> dict:
             "No of Tickets": no_of_tickers
         }
 
+@tool
+def generate_image(prompt: str) -> dict:
+    """
+    Generate an image from a text description, e.g. when the user asks to create, draw, design or
+    generate a picture, illustration, logo or artwork.
+    Pass a vivid, detailed prompt in English (subject, setting, style, lighting, colours).
+    The image is shown to the user below your reply with a download button, so do not include links,
+    markdown images or the image id in your answer; just briefly describe what you generated.
+    """
+    try:
+        result = image_gen.generate(prompt)
+        return {"status": "success", "image_id": result["image_id"], "prompt": prompt}
+    except Exception as e:
+        return {"status": "error", "error": f"Image generation failed: {e}"}
+
 def loadMcpTool() -> list[BaseTool]:
     """Load tools server by server so one unreachable server doesn't drop the others."""
     tools: list[BaseTool] = []
@@ -314,7 +330,7 @@ def google_search(query: str) -> dict:
         return {"error": str(e)}
 
 clientTools = loadMcpTool()
-agentTools = [get_weather_data, calculate, google_search, ragTool, bookMovieTicket, *clientTools]
+agentTools = [get_weather_data, calculate, google_search, ragTool, bookMovieTicket, generate_image, *clientTools]
 
 #* Integrating tools to llm model
 modelWithTools = model.bind_tools(agentTools) if agentTools else model
@@ -465,8 +481,8 @@ async def manage_context(state: ChatState) -> dict:
 
     print("Conversation summarized successfully.")
 
-    # Remove older messages from the checkpoint state
-    # while retaining the latest messages.
+    #* Remove older messages from the checkpoint state
+    #* while retaining the latest messages.
     return {
         "summary": updated_summary,
         "messages": [
@@ -474,18 +490,6 @@ async def manage_context(state: ChatState) -> dict:
             *recent_messages
         ]
     }
-
-# async def checkForSummary(state: ChatState) -> bool:
-#     """
-#     Check if the chat state needs to be summarized.
-#     We will summarize the chat if token count exceeds a certain threshold (e.g., 100 messages).
-#     and feed the summary back to the model to reduce context size.
-#     also we'll update the data in the database with the summary and remove the old messages from the state.
-#     """
-#     messages = state.get("messages", [])
-#     if len(messages) > 100:
-#         return True
-#     return False
 
 #* Tools node
 toolNode = ToolNode(agentTools)
@@ -549,23 +553,6 @@ async def _getChatHistory():
                 }
 
     return list(all_checkpoints.values())
-
-# async def _getChatHistory():
-#     all_checkpoints = {}
-#     async for checkpoint in checkpointer.alist(None):
-#         thread_id = checkpoint.config["configurable"]["thread_id"]
-
-#         if thread_id not in all_checkpoints:
-#             messages = checkpoint.checkpoint["channel_values"].get("messages", [])
-
-#             if messages:
-#                 msg_content = messages[0].content
-#                 msg_text = msg_content if isinstance(msg_content, str) else str(msg_content)
-#                 all_checkpoints[thread_id] = {
-#                     "thread_id": thread_id,
-#                     "msg": msg_text
-#                 }
-#     return list(all_checkpoints.values())
 
 def _retrieveChatHistory():
     return run_async(_getChatHistory())

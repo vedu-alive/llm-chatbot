@@ -22,7 +22,8 @@ if not (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")):
 
 from chatbot_backend import chatbot, _retrieveChatHistory, _retrieveConversation, submit_async_task, ingest_pdf, thread_document_metadata, get_pending_interrupt, deleteConversation
 import voice
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, AIMessageChunk
+import image_gen
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, AIMessageChunk, ToolMessage
 from langgraph.types import Command
 import uuid
 import html
@@ -117,6 +118,37 @@ def extractText(content):
                 parts.append(block.get("text", ""))
         return "".join(parts)
     return ""
+
+def generatedImageIds(tool_message) -> list[str]:
+    """Image ids produced by a generate_image tool call (its result carries only the id)."""
+    if getattr(tool_message, "name", None) != "generate_image":
+        return []
+    return image_gen.IMAGE_ID_PATTERN.findall(extractText(tool_message.content) or str(tool_message.content))
+
+def renderImages(image_ids, key_prefix):
+    """Preview each generated image with a download button."""
+    for image_id in image_ids:
+        image = image_gen.load(image_id)
+        if image is None:
+            st.caption("🖼️ This image is no longer available (generated images are cleared when the app restarts).")
+            continue
+        data, mime, file_name = image
+        st.image(data, width="stretch")
+        st.download_button("⬇️ Download image", data=data, file_name=file_name, mime=mime,
+                           key=f"dl_{key_prefix}_{image_id}")
+
+def buildHistory(messages):
+    """Checkpoint messages -> UI history, attaching generated images to the reply that follows them."""
+    history, pending_images = [], []
+    for m in messages:
+        if isinstance(m, ToolMessage):
+            pending_images += generatedImageIds(m)
+        elif isinstance(m, HumanMessage) and (text := extractText(m.content)):
+            history.append({"role": "user", "content": text})
+        elif isinstance(m, AIMessage) and ((text := extractText(m.content)) or pending_images):
+            history.append({"role": "assistant", "content": text, "images": pending_images})
+            pending_images = []
+    return history
 
 def loadConversation(thread_id):
     if(thread_id): 
@@ -236,15 +268,7 @@ for thread in st.session_state["chat_threads"]:
 
                 messages = loadConversation(thread_id)
 
-                st.session_state["message_history"] = [
-                    {
-                        "role": "user" if isinstance(m, HumanMessage) else "assistant",
-                        "content": text,
-                    }
-                    for m in messages
-                    if isinstance(m, (HumanMessage, AIMessage))
-                    and (text := extractText(m.content))
-                ]
+                st.session_state["message_history"] = buildHistory(messages)
 
                 st.rerun()
 
@@ -270,9 +294,11 @@ for thread in st.session_state["chat_threads"]:
 
 ############################################ * Main UI #################################################
 
-for msg in st.session_state['message_history']:
+for index, msg in enumerate(st.session_state['message_history']):
     with st.chat_message(msg['role']):
-        st.markdown(("🎙️ " if msg.get("voice") else "") + msg['content'])
+        if msg['content']:
+            st.markdown(("🎙️ " if msg.get("voice") else "") + msg['content'])
+        renderImages(msg.get("images", []), key_prefix=index)
         if msg.get("audio"):
             st.audio(msg["audio"], format=voice.audio_mime(msg["audio"]))
 
@@ -355,6 +381,8 @@ if(user_input):
         submit_async_task(runStream())
 
 
+        new_images: list[str] = []  # filled while streaming, rendered after the text
+
         def ai_only_stream():
             while True:
                 item = eventQueue.get()
@@ -367,6 +395,10 @@ if(user_input):
                 if chunk == "error":
                     yield f"\n[Error: {metadata}]"
                     break
+
+                if isinstance(chunk, ToolMessage):
+                    new_images.extend(generatedImageIds(chunk))
+                    continue
 
                 if not metadata or metadata.get("langgraph_node") != "chat_node":
                     continue
@@ -383,6 +415,9 @@ if(user_input):
                                 yield block.get("text", "")
 
         ai_message = st.write_stream(ai_only_stream())
+        if not isinstance(ai_message, str):  # write_stream returns a list when nothing was streamed
+            ai_message = "".join(x for x in (ai_message or []) if isinstance(x, str))
+        renderImages(new_images, key_prefix="new")
 
         #* If the run paused on a new interrupt, the page reruns below to show the prompt
         new_interrupt = get_pending_interrupt(st.session_state['thread_id'])
@@ -407,8 +442,10 @@ if(user_input):
                 else:
                     st.html(voice.browser_speech_html(speech_text), unsafe_allow_javascript=True)
 
-    if ai_message:
-        st.session_state['message_history'].append({"role": "assistant", "content": ai_message, "audio": reply_audio})
+    if ai_message or new_images:
+        st.session_state['message_history'].append(
+            {"role": "assistant", "content": ai_message, "audio": reply_audio, "images": new_images}
+        )
 
     if will_rerun:
         st.rerun()

@@ -6,6 +6,8 @@ A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI. Type or talk
 
 - **Voice assistant**: tap the mic in the chat box. Gemini transcribes speech, the agent answers, and the reply is
   spoken back with Groq's Orpheus TTS (falls back to edge-tts, then the browser's built-in speech). Works for confirmations too: say "yes" or "no".
+- **Image generation**: ask for a picture and the agent calls a `generate_image` tool (FLUX.1 [schnell] on
+  Cloudflare Workers AI); the image is previewed in the chat with a download button
 - **Tool-calling agent**: weather (Open-Meteo), calculator, Google Search grounding
 - **PDF Q&A (RAG)**: upload a PDF per chat, indexed with FAISS + Gemini embeddings
 - **MCP tools**: DeepWiki, fetch, time and a sandboxed filesystem via `langchain-mcp-adapters`
@@ -53,6 +55,8 @@ docker run -p 7860:7860 -e GOOGLE_API_KEY=... llm-chatbot
    ```toml
    GOOGLE_API_KEY = "your-key"
    GROQ_API_KEY = "your-groq-key"
+   CLOUDFLARE_ACCOUNT_ID = "your-account-id"
+   CLOUDFLARE_API_TOKEN = "your-workers-ai-token"
    DEMO_MODE = "true"
    MAX_MESSAGES_PER_SESSION = "25"
    ```
@@ -78,3 +82,7 @@ Chat history is stored in SQLite on the app's disk, so it resets when the app re
 | `GROQ_TTS_VOICE` | `hannah` | `autumn`, `diana`, `hannah`, `austin`, `daniel`, `troy` |
 | `TTS_VOICE` | `en-US-AvaMultilingualNeural` | edge-tts fallback voice (`edge-tts --list-voices`) |
 | `MAX_SPOKEN_CHARS` | `1000` | Longer replies are trimmed when read aloud |
+| `CLOUDFLARE_ACCOUNT_ID` / `CLOUDFLARE_API_TOKEN` | (none) | Image generation on Workers AI (free daily allowance). Without them, a keyless, rate-limited fallback is tried |
+| `CLOUDFLARE_IMAGE_MODEL` | `@cf/black-forest-labs/flux-1-schnell` | Workers AI text-to-image model |
+| `IMAGE_STEPS` | `4` | Diffusion steps (1–8); more is slower and uses more of the free allowance |
+| `IMAGE_DIR` | `./data/images` | Where generated images are saved |

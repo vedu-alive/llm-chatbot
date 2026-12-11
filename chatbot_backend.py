@@ -3,7 +3,7 @@ import requests
 import tempfile
 from typing import TypedDict, Annotated, Dict, Any, Optional
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage, RemoveMessage, AIMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_community.vectorstores import FAISS
@@ -14,10 +14,10 @@ import asyncio
 #* Persistent
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from langchain_mcp_adapters.client import MultiServerMCPClient
-from langchain_huggingface import HuggingFaceEmbeddings
 import aiosqlite
 import threading
 import shutil
+import sys
 from pathlib import Path
 
 #*Tools
@@ -73,8 +73,10 @@ def ingest_pdf(file_bytes: bytes, thread_id: str, filename: Optional[str] = None
             raise ValueError("No extractable text found in the PDF")
 
         #* Generate embeddings
-        embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2"
+        #* Gemini embeddings via API: no local torch model, so the app fits on small free hosts
+        embeddings = GoogleGenerativeAIEmbeddings(
+            model=os.getenv("EMBEDDING_MODEL", "models/gemini-embedding-001"),
+            google_api_key=os.getenv("GOOGLE_API_KEY"),
         )
 
         #* Create vector store
@@ -129,6 +131,10 @@ MCP_SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
 def _stdio_server(binary: str, fallback_cmd: str, fallback_args: list[str], extra_args: list[str] | None = None):
     """Prefer a pre-installed server binary, else run it through uvx/npx; skip it if neither exists."""
     extra_args = extra_args or []
+    #* Also look next to the running Python: pip-installed servers land there even if it isn't on PATH
+    local_bin = Path(sys.executable).parent / binary
+    if local_bin.exists():
+        return {"transport": "stdio", "command": str(local_bin), "args": extra_args}
     if shutil.which(binary):
         return {"transport": "stdio", "command": binary, "args": extra_args}
     if shutil.which(fallback_cmd):

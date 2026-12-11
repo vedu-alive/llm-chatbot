@@ -1,14 +1,3 @@
----
-title: LangGraph Agent Chatbot
-emoji: 🤖
-colorFrom: indigo
-colorTo: purple
-sdk: docker
-app_port: 7860
-pinned: false
-short_description: LangGraph agent with tools, PDF RAG, MCP and HITL
----
-
 # LangGraph Agent Chatbot
 
 A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI.
@@ -16,7 +5,7 @@ A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI.
 ## Features
 
 - **Tool-calling agent**: weather (Open-Meteo), calculator, Google Search grounding
-- **PDF Q&A (RAG)**: upload a PDF per chat, indexed with FAISS + `all-MiniLM-L6-v2` embeddings
+- **PDF Q&A (RAG)**: upload a PDF per chat, indexed with FAISS + Gemini embeddings
 - **MCP tools**: DeepWiki, fetch, time and a sandboxed filesystem via `langchain-mcp-adapters`
 - **Human-in-the-loop**: the movie-booking tool pauses the graph with `interrupt()` and resumes on yes/no
 - **Persistent memory**: async SQLite checkpointer, multiple conversations, streaming responses
@@ -34,14 +23,12 @@ START → manage_context → chat_node ⇄ tools
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install -r requirements.txt
 cp .env.example .env          # add your GOOGLE_API_KEY
 streamlit run chatbot_frontend.py
 ```
 
-The `fetch`/`time` MCP servers need [`uv`](https://docs.astral.sh/uv/) and the filesystem server needs Node.js.
-Any server whose command is missing is skipped.
+The filesystem MCP server needs Node.js (`npx`). Any MCP server whose command is missing is skipped.
 
 Or with Docker:
 
@@ -50,18 +37,20 @@ docker build -t llm-chatbot .
 docker run -p 7860:7860 -e GOOGLE_API_KEY=... llm-chatbot
 ```
 
-## Deploy (Hugging Face Spaces, free)
+## Deploy (Streamlit Community Cloud, free)
 
-1. Create a Space at huggingface.co/new-space → SDK **Docker** → Blank template.
-2. In the Space's **Settings → Variables and secrets**, add the secret `GOOGLE_API_KEY`
-   (optionally `HF_TOKEN`, `LANGCHAIN_API_KEY`).
-3. In this GitHub repo's **Settings → Secrets and variables → Actions**:
-   - secret `HF_TOKEN`: a Hugging Face token with **write** access
-   - variable `HF_SPACE`: `<hf-username>/<space-name>`
-4. Push to `main` (or run the *Deploy to Hugging Face Space* workflow). The Space builds the Dockerfile.
+1. Sign in at [share.streamlit.io](https://share.streamlit.io) with GitHub → **Create app** → *Deploy a public app from GitHub*.
+2. Repository `vedu-alive/llm-chatbot`, branch `main`, main file `chatbot_frontend.py`.
+3. **Advanced settings** → Python **3.12**, and paste into **Secrets**:
+   ```toml
+   GOOGLE_API_KEY = "your-key"
+   DEMO_MODE = "true"
+   MAX_MESSAGES_PER_SESSION = "25"
+   ```
+4. **Deploy**. `packages.txt` installs Node.js for the filesystem MCP server.
 
-The deployed app runs with `DEMO_MODE=true`: each visitor sees only their own conversations and is limited
-to `MAX_MESSAGES_PER_SESSION` messages. Free Spaces have no persistent disk, so chat history resets when the Space restarts.
+`DEMO_MODE` gives each visitor only their own conversations and caps messages per session.
+Chat history is stored in SQLite on the app's disk, so it resets when the app restarts or redeploys.
 
 ## Configuration
 
@@ -74,3 +63,4 @@ to `MAX_MESSAGES_PER_SESSION` messages. Free Spaces have no persistent disk, so 
 | `MAX_MESSAGES_PER_SESSION` | `25` | Cap used in demo mode |
 | `CHECKPOINT_DB_PATH` | `chatbot.db` | SQLite checkpoint file |
 | `MCP_SANDBOX_DIR` | `./sandbox` | Directory exposed to the filesystem MCP server |
+| `EMBEDDING_MODEL` | `models/gemini-embedding-001` | Embeddings for PDF search |

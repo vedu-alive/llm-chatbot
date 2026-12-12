@@ -20,23 +20,7 @@ if not (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")):
     )
     st.stop()
 
-from chatbot_backend import chatbot, _retrieveChatHistory, _retrieveConversation, submit_async_task, ingest_pdf, get_pending_interrupt, deleteConversation
-import voice
-import image_gen
-import guardrails
-from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, AIMessageChunk, ToolMessage
-from langgraph.types import Command
-import uuid
-import html
-import re
-
-#* Public demo mode: each browser session sees only its own chats, and messages per session are capped
-#* so visitors can't exhaust the API quota. Off by default for local use; the Dockerfile turns it on.
-DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() in ("1", "true", "yes")
-#* PDFs are embedded chunk by chunk through the Gemini API, so a cap keeps one upload from using the quota
-MAX_PDF_MB = int(os.getenv("MAX_PDF_MB", "10"))
-MAX_MESSAGES_PER_SESSION = int(os.getenv("MAX_MESSAGES_PER_SESSION", "25"))
-# first_three_str = " ".join(text.split()[:3])
+#* Styles go first so the startup skeleton below is already styled
 ############################################ * CSS ##############################################
 
 
@@ -85,12 +69,67 @@ div[data-testid="stSidebar"] button {
     opacity: 0.65;
     line-height: 1.4;
 }
+/* Skeleton loader: grey bars with a moving shine, shown while content loads */
+.skeleton { padding: 4px 0; }
+.skeleton-line {
+    height: 12px;
+    margin: 10px 0;
+    border-radius: 6px;
+    background: linear-gradient(90deg,
+        rgba(128, 128, 128, 0.12) 25%,
+        rgba(128, 128, 128, 0.30) 37%,
+        rgba(128, 128, 128, 0.12) 63%);
+    background-size: 400% 100%;
+    animation: skeleton-shimmer 1.4s ease infinite;
+}
+@keyframes skeleton-shimmer {
+    0%   { background-position: 100% 50%; }
+    100% { background-position: 0 50%; }
+}
 </style>
 """, unsafe_allow_html=True)
 
+#* Skeleton loader markup: three bars of different widths, like lines of text being loaded
+SKELETON_HTML = (
+    '<div class="skeleton">'
+    '<div class="skeleton-line" style="width: 92%"></div>'
+    '<div class="skeleton-line" style="width: 78%"></div>'
+    '<div class="skeleton-line" style="width: 55%"></div>'
+    '</div>'
+)
 
-############################################ * CSS ##############################################
 
+
+
+#* The first load imports the backend, which starts the agent, its tools and MCP servers and takes a
+#* few seconds. Show a skeleton chat meanwhile instead of a blank page. Later reruns reuse the loaded
+#* module, so this only appears on the first load.
+import sys
+_startup_skeleton = st.empty()
+if "chatbot_backend" not in sys.modules:
+    with _startup_skeleton.container():
+        with st.chat_message("assistant"):
+            st.markdown(SKELETON_HTML, unsafe_allow_html=True)
+
+from chatbot_backend import chatbot, _retrieveChatHistory, _retrieveConversation, submit_async_task, ingest_pdf, get_pending_interrupt, deleteConversation
+import voice
+import image_gen
+import guardrails
+from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, AIMessageChunk, ToolMessage
+from langgraph.types import Command
+import uuid
+import html
+import re
+
+_startup_skeleton.empty()  # backend ready: remove the startup skeleton
+
+#* Public demo mode: each browser session sees only its own chats, and messages per session are capped
+#* so visitors can't exhaust the API quota. Off by default for local use; the Dockerfile turns it on.
+DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() in ("1", "true", "yes")
+#* PDFs are embedded chunk by chunk through the Gemini API, so a cap keeps one upload from using the quota
+MAX_PDF_MB = int(os.getenv("MAX_PDF_MB", "10"))
+MAX_MESSAGES_PER_SESSION = int(os.getenv("MAX_MESSAGES_PER_SESSION", "25"))
+# first_three_str = " ".join(text.split()[:3])
 ############################################ * Utilities ##############################################
 def generateThreadId():
     return str(uuid.uuid4())
@@ -103,10 +142,17 @@ def addChatThread(thread_id, msg):
             return
     chat_threads.append({"thread_id": thread_id, "msg": msg})
 
+#* Shown as the assistant's first message on every fresh load and new chat. Display-only: it is not
+#* sent to the model, so it costs nothing and doesn't change the agent's behaviour.
+GREETING = "Hello! 👋 How can I assist you today?"
+
+def freshHistory():
+    return [{"role": "assistant", "content": GREETING, "greeting": True}]
+
 def resetChat():
     thread_id = generateThreadId()
     st.session_state['thread_id'] = thread_id
-    st.session_state['message_history'] = []
+    st.session_state['message_history'] = freshHistory()
 
 def extractText(content):
     """Return only the text from message content (str or list of content blocks like Gemini's)."""
@@ -142,7 +188,7 @@ def renderImages(image_ids, key_prefix):
 
 def buildHistory(messages):
     """Checkpoint messages -> UI history, attaching generated images to the reply that follows them."""
-    history, pending_images = [], []
+    history, pending_images = freshHistory(), []  # reopened chats start with the greeting too
     for m in messages:
         if isinstance(m, ToolMessage):
             pending_images += generatedImageIds(m)
@@ -161,7 +207,7 @@ def loadConversation(thread_id):
 ############################################ * Session setup ##############################################
 
 if "message_history" not in st.session_state:
-    st.session_state['message_history'] = []
+    st.session_state['message_history'] = freshHistory()
 
 if "thread_id" not in st.session_state:
     st.session_state['thread_id'] = generateThreadId()
@@ -270,7 +316,7 @@ for thread in st.session_state["chat_threads"]:
 
                 if st.session_state.get("thread_id") == thread_id:
                     st.session_state["thread_id"] = generateThreadId()
-                    st.session_state["message_history"] = []
+                    st.session_state["message_history"] = freshHistory()
 
                 st.rerun()
 
@@ -457,14 +503,21 @@ if(user_input):
         #* then the text has already been shown, so the stream itself has to be filtered too.
         redactor = guardrails.StreamRedactor()
 
+        #* Skeleton while the assistant thinks (and while its tools run), removed when the first words arrive
+        thinking = st.empty()
+        thinking.markdown(SKELETON_HTML, unsafe_allow_html=True)
+
         def ai_only_stream():
             for text in raw_ai_text():
                 if safe := redactor.feed(text):
+                    thinking.empty()
                     yield safe
             if rest := redactor.flush():
+                thinking.empty()
                 yield rest
 
         ai_message = st.write_stream(ai_only_stream())
+        thinking.empty()  # also covers replies with no text (e.g. only an image, or a confirmation request)
         if not isinstance(ai_message, str):  # write_stream returns a list when nothing was streamed
             ai_message = "".join(x for x in (ai_message or []) if isinstance(x, str))
         renderImages(new_images, key_prefix="new")

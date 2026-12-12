@@ -20,7 +20,7 @@ if not (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")):
     )
     st.stop()
 
-from chatbot_backend import chatbot, _retrieveChatHistory, _retrieveConversation, submit_async_task, ingest_pdf, thread_document_metadata, get_pending_interrupt, deleteConversation
+from chatbot_backend import chatbot, _retrieveChatHistory, _retrieveConversation, submit_async_task, ingest_pdf, get_pending_interrupt, deleteConversation
 import voice
 import image_gen
 import guardrails
@@ -33,6 +33,8 @@ import re
 #* Public demo mode: each browser session sees only its own chats, and messages per session are capped
 #* so visitors can't exhaust the API quota. Off by default for local use; the Dockerfile turns it on.
 DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() in ("1", "true", "yes")
+#* PDFs are embedded chunk by chunk through the Gemini API, so a cap keeps one upload from using the quota
+MAX_PDF_MB = int(os.getenv("MAX_PDF_MB", "10"))
 MAX_MESSAGES_PER_SESSION = int(os.getenv("MAX_MESSAGES_PER_SESSION", "25"))
 # first_three_str = " ".join(text.split()[:3])
 ############################################ * CSS ##############################################
@@ -195,31 +197,6 @@ if st.sidebar.button("➕ New Chat", key="new_chat"):
     resetChat()
     st.rerun()
 
-#* Upload Pdf
-if thread_docs:
-    latest_doc = list(thread_docs.values())[-1]
-    st.sidebar.success(
-        f"Using `{latest_doc.get('filename')}` "
-        f"({latest_doc.get('chunks')} chunks from {latest_doc.get('documents')} pages)"
-    )
-else:
-    st.sidebar.info("No PDF indexed yet.")
-
-uploaded_pdf = st.sidebar.file_uploader("Upload a PDF for this chat", type=["pdf"])
-
-if uploaded_pdf:
-    if uploaded_pdf.name in thread_docs:
-        st.sidebar.info(f"`{uploaded_pdf.name}` already processed for this chat.")
-    else:
-        with st.sidebar.status("Indexing PDF…", expanded=True) as status_box:
-            summary = ingest_pdf(
-                uploaded_pdf.getvalue(),
-                thread_id=thread_key,
-                filename=uploaded_pdf.name,
-            )
-            thread_docs[uploaded_pdf.name] = summary
-            status_box.update(label="✅ PDF indexed", state="complete", expanded=False)
-    
 st.sidebar.header("💬 My Conversations")
 
 active_thread_id = st.session_state.get("thread_id")
@@ -301,6 +278,8 @@ for thread in st.session_state["chat_threads"]:
 
 for index, msg in enumerate(st.session_state['message_history']):
     with st.chat_message(msg['role']):
+        for name in msg.get("attachments", []):
+            st.caption(f"📎 {name}")
         if msg['content']:
             st.markdown(("🎙️ " if msg.get("voice") else "") + msg['content'])
         renderImages(msg.get("images", []), key_prefix=index)
@@ -325,15 +304,50 @@ limit_reached = DEMO_MODE and st.session_state["messages_sent"] >= MAX_MESSAGES_
 if limit_reached:
     st.info(f"Demo limit of {MAX_MESSAGES_PER_SESSION} messages reached for this session. Refresh the page to start over.")
 
+#* Which PDF this chat is answering from (set by attaching one in the chat box below).
+#* A placeholder, so it can be updated in the same run when a new PDF is attached.
+doc_caption = st.empty()
+
+def showDocCaption():
+    if thread_docs:
+        latest_doc = list(thread_docs.values())[-1]
+        doc_caption.caption(
+            f"📄 Using `{latest_doc.get('filename')}` for this chat "
+            f"({latest_doc.get('documents')} pages, {latest_doc.get('chunks')} chunks). Attach another PDF to replace it."
+        )
+
+showDocCaption()
+
 submitted = st.chat_input(
-    "Say or type yes or no to continue..." if pending_interrupt is not None else "Type here, or tap the mic to talk...",
+    "Say or type yes or no to continue..." if pending_interrupt is not None else "Type, attach a PDF, or tap the mic...",
     disabled=limit_reached,
     accept_audio=True,
+    accept_file=True,          # 📎 button in the chat box; one PDF per message
+    file_type=["pdf"],
+    max_upload_size=MAX_PDF_MB,
 )
 
-#* chat_input returns text plus an optional recording; a recording is transcribed with Gemini
+#* chat_input returns text plus an optional recording and attached files
 user_input = None
 is_voice = False
+attachments: list[str] = []
+
+#* Index an attached PDF before anything else, so a question sent with it can already use it.
+#* The backend keeps one document per chat, so a new PDF replaces the previous one.
+for pdf in (getattr(submitted, "files", None) or []) if submitted else []:
+    if pdf.name in thread_docs:
+        attachments.append(pdf.name)
+        continue
+    with st.status(f"Indexing `{pdf.name}`…", expanded=False) as status_box:
+        try:
+            thread_docs.clear()
+            thread_docs[pdf.name] = ingest_pdf(pdf.getvalue(), thread_id=thread_key, filename=pdf.name)
+            attachments.append(pdf.name)
+            status_box.update(label=f"✅ `{pdf.name}` indexed", state="complete")
+            showDocCaption()
+        except Exception as exc:
+            status_box.update(label=f"Couldn't read `{pdf.name}`: {exc}", state="error")
+
 if submitted:
     recording = getattr(submitted, "audio", None)
     typed = (getattr(submitted, "text", submitted) or "").strip()
@@ -350,10 +364,22 @@ if submitted:
     else:
         user_input = typed
 
+#* A PDF sent without a question: show it was attached, but don't spend a model call
+if attachments and not user_input:
+    st.session_state['message_history'].append({"role": "user", "content": "", "attachments": attachments})
+    st.session_state['message_history'].append(
+        {"role": "assistant", "content": f"Got `{attachments[-1]}`. Ask me anything about it."}
+    )
+    st.rerun()
+
 if(user_input):
     st.session_state["messages_sent"] += 1
-    st.session_state['message_history'].append({"role": "user", "content": user_input, "voice": is_voice})
+    st.session_state['message_history'].append(
+        {"role": "user", "content": user_input, "voice": is_voice, "attachments": attachments}
+    )
     with st.chat_message("user"):
+        for name in attachments:
+            st.caption(f"📎 {name}")
         st.text(("🎙️ " if is_voice else "") + user_input)
     addChatThread(thread_id=st.session_state['thread_id'], msg=user_input)
 
@@ -473,10 +499,3 @@ if(user_input):
 
     if will_rerun:
         st.rerun()
-
-    doc_meta = thread_document_metadata(thread_key)
-    if doc_meta:
-        st.caption(
-            f"Document indexed: {doc_meta.get('filename')} "
-            f"(chunks: {doc_meta.get('chunks')}, pages: {doc_meta.get('documents')})"
-        )

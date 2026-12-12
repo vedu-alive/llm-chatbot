@@ -9,7 +9,7 @@ A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI. Type or talk
 - **Image generation**: ask for a picture and the agent calls a `generate_image` tool (FLUX.1 [schnell] on
   Cloudflare Workers AI); the image is previewed in the chat with a download button
 - **Tool-calling agent**: weather (Open-Meteo), calculator, Google Search grounding
-- **PDF Q&A (RAG)**: upload a PDF per chat, indexed with FAISS + Gemini embeddings
+- **PDF Q&A (RAG)**: attach a PDF with the 📎 button in the chat box; it's indexed with FAISS + Gemini embeddings
 - **MCP tools**: DeepWiki, fetch, time and a sandboxed filesystem via `langchain-mcp-adapters`
 - **Human-in-the-loop**: the movie-booking tool pauses the graph with `interrupt()` and resumes on yes/no
 - **Persistent memory**: async SQLite checkpointer, multiple conversations, streaming responses
@@ -107,6 +107,7 @@ Chat history is stored in SQLite on the app's disk, so it resets when the app re
 | `CLOUDFLARE_IMAGE_MODEL` | `@cf/black-forest-labs/flux-1-schnell` | Workers AI text-to-image model |
 | `IMAGE_STEPS` | `4` | Diffusion steps (1–8); more is slower and uses more of the free allowance |
 | `IMAGE_DIR` | `./data/images` | Where generated images are saved |
+| `MAX_PDF_MB` | `10` | Largest PDF that can be attached |
 | `MAX_TOOL_ROUNDS_PER_TURN` | `5` | Tool-call rounds allowed per message |
 | `MAX_IMAGES_PER_SESSION` | `5` | Images per visitor session (demo mode) |
 | `MAX_IMAGES_PER_DAY` | `100` | Images per day across the app (demo mode) |

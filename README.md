@@ -1,6 +1,13 @@
 # LangGraph Agent Chatbot
 
+[![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://vedansh-llm-chatbot.streamlit.app/)
+
+**Live demo: [vedansh-llm-chatbot.streamlit.app](https://vedansh-llm-chatbot.streamlit.app/)**
+
 A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI. Type or talk to it.
+
+> The demo runs on Streamlit's free tier and sleeps when idle. If you see a "wake up" button, click it and
+> give it about 30 seconds.
 
 ## Features
 

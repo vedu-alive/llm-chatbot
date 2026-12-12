@@ -1,4 +1,4 @@
-from langgraph.graph import StateGraph, START
+from langgraph.graph import StateGraph, START, END
 import requests
 import tempfile
 from typing import TypedDict, Annotated, Dict, Any, Optional
@@ -272,6 +272,15 @@ def generate_image(prompt: str, config: RunnableConfig) -> dict:
     The image is shown to the user below your reply with a download button, so do not include links,
     markdown images or the image id in your answer; just briefly describe what you generated.
     """
+    #* Guard 4: check the prompt against the content policy before generating. The image model has no
+    #* safety filter of its own and the result is published by this app, so if the check can't run,
+    #* we refuse (fail closed) rather than risk an unsafe image.
+    verdict = guardrails.policy_check(prompt, purpose="image_prompt")
+    if not verdict["allowed"]:
+        if verdict["checked_by"] == "none":
+            return {"status": "error", "error": "The image safety check is temporarily unavailable. Please try again in a minute."}
+        return {"status": "error", "error": f"This image request was declined by the content policy ({verdict['category']}). Tell the user it can't be generated."}
+
     configurable = (config or {}).get("configurable", {})
     session_id = str(configurable.get("session_id") or configurable.get("thread_id", ""))
     limit_message = guardrails.image_quota.try_acquire(session_id)
@@ -298,6 +307,9 @@ def loadMcpTool() -> list[BaseTool]:
 class ChatState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
     summary: str
+    #* Latest guard verdict (blocked or not, scores). Kept in state so it shows up in LangSmith traces
+    #* and so the graph can route a blocked message straight to the end.
+    guard: dict
 
 # Configure according to the selected model's documented context limit.
 CONTEXT_TOKEN_LIMIT = int(
@@ -501,7 +513,9 @@ async def manage_context(state: ChatState) -> dict:
     }
 
 #* Tools node
-#* Tool output from outside sources is wrapped in <untrusted_content> tags (see guardrails.py)
+#* Every tool call goes through guardrails.(a)wrap_tool_call, which: asks the user before tools that change
+#* files (guard 5), scans untrusted output for prompt injection (guard 3) and wraps it in <untrusted_content>
+#* tags (guard 2). A hook on the ToolNode covers MCP tools too, which we can't edit.
 toolNode = ToolNode(agentTools, wrap_tool_call=guardrails.wrap_tool_call, awrap_tool_call=guardrails.awrap_tool_call)
 
 
@@ -509,21 +523,38 @@ toolNode = ToolNode(agentTools, wrap_tool_call=guardrails.wrap_tool_call, awrap_
 # checkpointer = SqliteSaver(conn=conn)
 graph = StateGraph(ChatState)
 
+#* Flow of one turn:
+#*   START -> input_guard --(blocked)--> END
+#*                        --(allowed)--> manage_context -> chat_node <-> tools
+#*                                                          chat_node --(final answer)--> output_guard -> END
+#* input_guard screens the user's message before the model sees it; output_guard removes leaked
+#* credentials from the final answer before it is saved (see guardrails.py for why each exists).
+
 # Nodes
+graph.add_node("input_guard", guardrails.input_guard)
 graph.add_node("manage_context", manage_context)
 graph.add_node("chat_node", chat_node)
 graph.add_node("tools", toolNode)
+graph.add_node("output_guard", guardrails.output_guard)
 
 # Edges
-graph.add_edge(START, "manage_context")
+graph.add_edge(START, "input_guard")
+graph.add_conditional_edges(
+    "input_guard",
+    guardrails.route_after_input_guard,
+    {"allowed": "manage_context", "blocked": END},
+)
 graph.add_edge("manage_context", "chat_node")
 
+#* tools_condition returns "tools" when the reply has tool calls, else END; send END to output_guard instead
 graph.add_conditional_edges(
     "chat_node",
-    tools_condition
+    tools_condition,
+    {"tools": "tools", END: "output_guard"},
 )
 
 graph.add_edge("tools", "chat_node")
+graph.add_edge("output_guard", END)
 
 async def _init_checkpointer():
     db_path = Path(os.getenv("CHECKPOINT_DB_PATH", "chatbot.db"))

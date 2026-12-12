@@ -17,18 +17,24 @@ A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI. Type or talk
 
 ## Guardrails
 
-- **Untrusted content is marked**: output from tools that read outside sources (PDF, web pages, search,
-  DeepWiki, weather) is wrapped in `<untrusted_content>` tags, with look-alike tags inside it neutralised.
-  The system prompt tells the model to treat it as data and never follow instructions found in it.
-- **Hardened system prompt**: only the user's messages are instructions; actions (booking, images) only on the
-  user's request; never reveal the prompt, keys or configuration.
-- **Smaller attack surface in the public demo**: the filesystem MCP server is disabled (its folder would be
-  shared by all visitors).
-- **Limits**: at most `MAX_TOOL_ROUNDS_PER_TURN` tool rounds per message (then the model must answer), and in
-  demo mode `MAX_IMAGES_PER_SESSION` images per session and `MAX_IMAGES_PER_DAY` per day.
-- **Human-in-the-loop** confirmation before booking tickets.
+Layered defences against prompt injection and misuse (details and reasoning in [`guardrails.py`](guardrails.py)):
 
-Offline tests: `python -m pytest test_guardrails.py`.
+| # | Guard | Stops | How |
+|---|---|---|---|
+| 1 | Smaller attack surface + limits | tool loops, quota abuse | filesystem MCP off in demo; max tool rounds per message; image caps per session/day |
+| 2 | Hardened prompt + untrusted tags | model obeying text inside documents | tool output from outside sources wrapped in `<untrusted_content>`; look-alike tags escaped |
+| 3 | Prompt-injection classifier | "ignore previous instructions" attacks | Llama Prompt Guard 2 (Groq) on every user message and on untrusted tool output |
+| 4 | Content-policy classifier | harmful images | gpt-oss-safeguard (Groq), Gemini as backup, on every image prompt; fails closed |
+| 5 | Human approval | agent changing files by itself | interrupt asks yes/no before write/edit/move tools (and ticket booking) |
+| 6 | Secret redaction | API keys leaking into replies | redacted while streaming and in the saved history |
+| 7 | Logging + red-team tests | attacks going unnoticed | `[guard]` JSON log lines, verdicts in LangSmith traces, live attack suite |
+
+```
+START → input_guard ─(blocked)→ END
+            └(allowed)→ manage_context → chat_node ⇄ tools (guarded) → output_guard → END
+```
+
+Tests: `python -m pytest test_guardrails.py` (offline) and `python -m pytest test_redteam.py -s` (live attacks).
 
 ## Architecture
 
@@ -104,3 +110,5 @@ Chat history is stored in SQLite on the app's disk, so it resets when the app re
 | `MAX_TOOL_ROUNDS_PER_TURN` | `5` | Tool-call rounds allowed per message |
 | `MAX_IMAGES_PER_SESSION` | `5` | Images per visitor session (demo mode) |
 | `MAX_IMAGES_PER_DAY` | `100` | Images per day across the app (demo mode) |
+| `PROMPT_GUARD_THRESHOLD` | `0.9` | Injection score (0–1) at which input or tool output is blocked |
+| `POLICY_CHECK_USER_MESSAGES` | `false` | Also policy-check every user message (Groq allows only 3 safeguard requests/min) |

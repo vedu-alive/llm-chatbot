@@ -23,6 +23,7 @@ if not (os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY")):
 from chatbot_backend import chatbot, _retrieveChatHistory, _retrieveConversation, submit_async_task, ingest_pdf, thread_document_metadata, get_pending_interrupt, deleteConversation
 import voice
 import image_gen
+import guardrails
 from langchain_core.messages import HumanMessage, AIMessage, SystemMessage, AIMessageChunk, ToolMessage
 from langgraph.types import Command
 import uuid
@@ -387,7 +388,8 @@ if(user_input):
 
         new_images: list[str] = []  # filled while streaming, rendered after the text
 
-        def ai_only_stream():
+        def raw_ai_text():
+            """Text of the assistant's reply as it streams in (tool calls and other nodes are skipped)."""
             while True:
                 item = eventQueue.get()
 
@@ -404,7 +406,14 @@ if(user_input):
                     new_images.extend(generatedImageIds(chunk))
                     continue
 
-                if not metadata or metadata.get("langgraph_node") != "chat_node":
+                node = (metadata or {}).get("langgraph_node")
+
+                #* A message blocked by input_guard never reaches chat_node; its refusal comes from the guard node
+                if node == "input_guard" and isinstance(chunk, AIMessage):
+                    yield extractText(chunk.content)
+                    continue
+
+                if node != "chat_node":
                     continue
 
                 if isinstance(chunk, AIMessageChunk):
@@ -417,6 +426,17 @@ if(user_input):
                         for block in content:
                             if isinstance(block, dict) and block.get("type") == "text":
                                 yield block.get("text", "")
+
+        #* Guard 6 (UI side): redact credentials while streaming. output_guard cleans the saved copy, but by
+        #* then the text has already been shown, so the stream itself has to be filtered too.
+        redactor = guardrails.StreamRedactor()
+
+        def ai_only_stream():
+            for text in raw_ai_text():
+                if safe := redactor.feed(text):
+                    yield safe
+            if rest := redactor.flush():
+                yield rest
 
         ai_message = st.write_stream(ai_only_stream())
         if not isinstance(ai_message, str):  # write_stream returns a list when nothing was streamed

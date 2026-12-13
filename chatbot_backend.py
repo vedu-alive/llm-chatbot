@@ -29,6 +29,7 @@ from langchain_core.messages import (
     BaseMessage,
 )
 import image_gen
+import owner_mail
 import guardrails
 from dotenv import load_dotenv
 import os
@@ -293,6 +294,50 @@ def generate_image(prompt: str, config: RunnableConfig) -> dict:
         guardrails.image_quota.release(session_id)
         return {"status": "error", "error": f"Image generation failed: {e}"}
 
+@tool
+def send_email_to_owner(sender_name: str, sender_contact: str, message: str, config: RunnableConfig) -> dict:
+    """
+    Email a message from the user to Vedansh, the owner and creator of this app.
+    Call this ONLY when the user wants to contact, reach, hire or message the owner.
+    You need all three from the user's own messages: their name, a way to reply to them
+    (email address or phone number) and the message. If any is missing, ask the user for it;
+    never invent details. The email can only go to the owner. The app shows the user a preview
+    and asks them to approve it before anything is sent, so don't ask for confirmation yourself.
+    """
+    #* 1. Fail fast: tell the user now if email isn't set up, the details are unusable, or they've hit
+    #*    the limit, rather than after they've approved. (This part re-runs when the graph resumes
+    #*    after the interrupt below; that's fine because it doesn't change anything.)
+    if not owner_mail.is_configured():
+        return {"status": "error", "error": "Emailing the owner isn't set up on this server yet. Suggest the user reach out on LinkedIn or GitHub instead."}
+    problem = owner_mail.validate(sender_name, sender_contact, message)
+    if problem:
+        return {"status": "error", "error": problem}
+    configurable = (config or {}).get("configurable", {})
+    session_id = str(configurable.get("session_id") or configurable.get("thread_id", ""))
+    limit_message = guardrails.email_quota.peek(session_id)
+    if limit_message:
+        return {"status": "error", "error": limit_message}
+
+    #* 2. Human in the loop: pause the graph and show the exact email. Nothing is sent without "yes",
+    #*    so a prompt injection can't make the agent send mail behind the user's back.
+    answer = interrupt(owner_mail.approval_prompt(sender_name, sender_contact, message))
+    if not owner_mail.is_approval(answer):
+        guardrails.log_event("email_declined")
+        return {"status": "cancelled", "message": "The user said no at the preview, so nothing was sent. Tell them it was not sent and offer to change the message."}
+
+    #* 3. Reserve one email from the quota only now, and give it back if sending fails.
+    limit_message = guardrails.email_quota.try_acquire(session_id)
+    if limit_message:
+        return {"status": "error", "error": limit_message}
+    try:
+        owner_mail.send(sender_name, sender_contact, message)
+    except Exception as e:
+        guardrails.email_quota.release(session_id)
+        guardrails.log_event("email_failed", error=str(e)[:200])
+        return {"status": "error", "error": "The email could not be sent right now. Ask the user to try again later."}
+    guardrails.log_event("email_sent")
+    return {"status": "success", "message": f"Email sent to {owner_mail.OWNER_NAME}. Briefly confirm it was sent and that {owner_mail.OWNER_NAME} will reply using the contact details the user gave."}
+
 def loadMcpTool() -> list[BaseTool]:
     """Load tools server by server so one unreachable server doesn't drop the others."""
     tools: list[BaseTool] = []
@@ -351,7 +396,7 @@ def google_search(query: str) -> dict:
         return {"error": str(e)}
 
 clientTools = loadMcpTool()
-agentTools = [get_weather_data, calculate, google_search, ragTool, bookMovieTicket, generate_image, *clientTools]
+agentTools = [get_weather_data, calculate, google_search, ragTool, bookMovieTicket, generate_image, send_email_to_owner, *clientTools]
 
 #* Integrating tools to llm model
 modelWithTools = model.bind_tools(agentTools) if agentTools else model

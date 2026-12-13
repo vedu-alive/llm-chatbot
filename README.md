@@ -21,6 +21,9 @@ A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI. Type or talk
 
 ## Features
 
+- **Contact the owner**: visitors write a message and their contact details, and the agent emails them to me
+  through EmailJS. It always shows the exact email and waits for the visitor's "yes" before sending (human in the
+  loop), can only email the owner, and is rate-limited.
 - **Voice assistant**: tap the mic in the chat box. Gemini transcribes speech, the agent answers, and the reply is
   spoken back with Groq's Orpheus TTS (falls back to edge-tts, then the browser's built-in speech). Works for confirmations too: say "yes" or "no".
 - **Image generation**: ask for a picture and the agent calls a `generate_image` tool (FLUX.1 [schnell] on
@@ -180,5 +183,9 @@ Chat history is stored in SQLite on the app's disk, so it resets when the app re
 | `MAX_TOOL_ROUNDS_PER_TURN` | `5` | Tool-call rounds allowed per message |
 | `MAX_IMAGES_PER_SESSION` | `5` | Images per visitor session (demo mode) |
 | `MAX_IMAGES_PER_DAY` | `100` | Images per day across the app (demo mode) |
+| `EMAILJS_SERVICE_ID` / `EMAILJS_TEMPLATE_ID` / `EMAILJS_PUBLIC_KEY` | (none) | Enables "contact the owner" emails via [EmailJS](https://www.emailjs.com/) (free 200/month). Setup steps are in `owner_mail.py` |
+| `EMAILJS_PRIVATE_KEY` | (none) | EmailJS private key (recommended; required if "Use Private Key" is on) |
+| `OWNER_EMAIL` / `OWNER_NAME` | (none) / `Vedansh` | Recipient passed to the template as `{{to_email}}`, and the name shown to visitors |
+| `MAX_EMAILS_PER_SESSION` / `MAX_EMAILS_PER_DAY` | `2` / `20` | Limits on owner emails (always enforced) |
 | `PROMPT_GUARD_THRESHOLD` | `0.9` | Injection score (0–1) at which input or tool output is blocked |
 | `POLICY_CHECK_USER_MESSAGES` | `false` | Also policy-check every user message (Groq allows only 3 safeguard requests/min) |

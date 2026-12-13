@@ -144,7 +144,11 @@ def addChatThread(thread_id, msg):
 
 #* Shown as the assistant's first message on every fresh load and new chat. Display-only: it is not
 #* sent to the model, so it costs nothing and doesn't change the agent's behaviour.
-GREETING = "Hello! 👋 How can I assist you today?"
+GREETING = (
+    "Hello! 👋 How can I assist you today?\n\n"
+    "📬 **Connect with the owner:** write your message and your contact details here in the chat, "
+    "and I'll email them to the owner."
+)
 
 def freshHistory():
     return [{"role": "assistant", "content": GREETING, "greeting": True}]

@@ -535,7 +535,9 @@ if(user_input):
         if is_voice:
             parts = [voice.to_speech_text(ai_message)] if ai_message else []
             if will_rerun:
-                parts.append(f"Please confirm: {new_interrupt}")
+                #* Prompts can be Markdown (the email preview has **From:** etc.): clean them like replies,
+                #* so the voice doesn't read out asterisks
+                parts.append(voice.to_speech_text(f"Please confirm: {new_interrupt}"))
             speech_text = " ".join(p for p in parts if p)
             if speech_text:
                 with st.spinner("Generating voice reply…"):

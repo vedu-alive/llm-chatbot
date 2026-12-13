@@ -11,9 +11,9 @@ strangers from your account.
 
 EmailJS setup (one time):
   1. emailjs.com → Email Services → connect Gmail → note the Service ID.
-  2. Email Templates → new template. Set "To Email" to your address (or {{to_email}}),
-     "Reply To" to {{reply_to}}, and use {{from_name}}, {{contact}}, {{message}}, {{sent_at}} in
-     the body. Note the Template ID.
+  2. Email Templates → use an existing template or create one. Set "To Email" to your address (or {{to_email}}).
+     Any of these variables work: {{name}}/{{from_name}}, {{email}}/{{reply_to}}, {{message}},
+     {{contact}}, {{title}}/{{subject}}, {{time}}. Note the Template ID.
   3. Account → General: copy the Public Key and the Private Key.
   4. Account → Security: turn on "Allow EmailJS API for non-browser applications" (we call it
      from the server) and "Use Private Key".
@@ -139,19 +139,28 @@ def send(sender_name: str, sender_contact: str, message: str) -> None:
     if not is_configured():
         raise RuntimeError("EmailJS is not configured")
     name, contact, body = clean(sender_name, sender_contact, message)
-    reply_to = EMAIL_PATTERN.search(contact)
+    found_email = EMAIL_PATTERN.search(contact)
+    reply_to = found_email.group(0) if found_email else ""
+    sent_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    # Why several names for the same value: EmailJS templates refer to variables by name, and the
+    # built-in templates use different ones ("Contact Us" uses {{name}}/{{email}}/{{title}}/{{time}},
+    # older ones {{from_name}}/{{reply_to}}). Sending all of them means an existing template works
+    # as-is; EmailJS ignores the variables a template doesn't use.
+    params = {
+        "name": name, "from_name": name, "user_name": name,
+        "email": reply_to or contact, "from_email": reply_to, "user_email": reply_to, "reply_to": reply_to,
+        "contact": contact, "phone": contact if not found_email else "",
+        "message": f"{body}\n\nContact: {contact}",  # contact in the body too, in case the template omits it
+        "title": f"Message from {name} via your chatbot",
+        "subject": f"Message from {name} via your chatbot",
+        "time": sent_at, "sent_at": sent_at,
+        "to_name": OWNER_NAME, "to_email": cfg["owner_email"],
+    }
     payload = {
         "service_id": cfg["service_id"],
         "template_id": cfg["template_id"],
         "user_id": cfg["public_key"],
-        "template_params": {
-            "from_name": name,
-            "contact": contact,
-            "reply_to": reply_to.group(0) if reply_to else "",
-            "message": body,
-            "to_email": cfg["owner_email"],
-            "sent_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        },
+        "template_params": params,
     }
     if cfg["private_key"]:
         payload["accessToken"] = cfg["private_key"]

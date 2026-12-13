@@ -9,6 +9,16 @@ A chatbot built on **LangGraph** + **Gemini**, with a Streamlit UI. Type or talk
 > The demo runs on Streamlit's free tier and sleeps when idle. If you see a "wake up" button, click it and
 > give it about 30 seconds.
 
+## Screenshots
+
+| Tool calling (weather API + calculator in one turn) | Image generation with preview and download |
+| :---: | :---: |
+| ![Agent answering a weather and a math question in one reply](docs/screenshots/tools.png) | ![A generated watercolor image with a Download button](docs/screenshots/image-generation.png) |
+
+**Guardrails:** a prompt-injection attempt is blocked before it reaches the model.
+
+![The input guard refusing a prompt-injection attempt](docs/screenshots/guardrail.png)
+
 ## Features
 
 - **Voice assistant**: tap the mic in the chat box. Gemini transcribes speech, the agent answers, and the reply is

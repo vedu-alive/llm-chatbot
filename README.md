@@ -45,17 +45,69 @@ Tests: `python -m pytest test_guardrails.py` (offline) and `python -m pytest tes
 
 ## Architecture
 
-```
-START → manage_context → chat_node ⇄ tools
-                              ↓
-                             END
+```mermaid
+flowchart LR
+    U(["👤 User<br/>text · voice · PDF"]) --> FE
+
+    subgraph FE["Streamlit frontend · chatbot_frontend.py"]
+        direction TB
+        CI["chat_input<br/>accept_audio + accept_file"]
+        ST["st.write_stream<br/>+ StreamRedactor"]
+        IMG["image preview<br/>+ download"]
+    end
+
+    CI -- "audio" --> STT["voice.transcribe<br/>Gemini STT"]
+    STT --> AG
+    CI -- "PDF" --> RAG["ingest_pdf<br/>Gemini embeddings → FAISS"]
+    CI -- "text" --> AG
+
+    subgraph AG["LangGraph agent · chatbot_backend.py (own asyncio thread)"]
+        direction TB
+        IG{{"input_guard<br/>Prompt Guard + policy"}}
+        MC["manage_context<br/>summarise old turns"]
+        CN["chat_node<br/>Gemini"]
+        TN["tools<br/>guarded by wrap_tool_call"]
+        OG{{"output_guard<br/>redact secrets"}}
+        IG -- "allowed" --> MC --> CN
+        CN <--> TN
+        CN --> OG
+    end
+
+    IG -- "blocked → refusal" --> ST
+    OG -- "queue → tokens" --> ST
+    AG <--> DB[("SQLite checkpointer<br/>threads · HITL interrupts")]
+
+    TN --> T1["ragTool"] --> RAG
+    TN --> T2["generate_image<br/>Cloudflare FLUX → Pollinations"] --> IMG
+    TN --> T3["google_search · weather · calculate"]
+    TN --> T4["bookMovieTicket<br/>interrupt → user approves"]
+    TN --> T5["MCP servers<br/>DeepWiki · fetch · time"]
+
+    ST --> TTS["voice.synthesize<br/>Groq Orpheus → edge-tts → browser"]
+    TTS --> SPK(["🔊 spoken reply"])
 ```
 
-Voice wraps the graph, so every tool, RAG and human-in-the-loop flow works by voice as well:
+### Agent graph
 
+```mermaid
+flowchart LR
+    S((START)) --> IG{{input_guard}}
+    IG -- blocked --> E((END))
+    IG -- allowed --> MC[manage_context] --> CN[chat_node]
+    CN -- "tool calls" --> TN[tools] --> CN
+    CN -- "final answer" --> OG{{output_guard}} --> E
 ```
-🎙️ mic → Gemini speech-to-text → LangGraph agent → Groq Orpheus TTS → 🔊
-```
+
+| Piece | Why it exists |
+| --- | --- |
+| `input_guard` | Screens the user's message for prompt injection and unsafe requests *before* the model sees it, so a blocked message never costs a model call. |
+| `manage_context` | Summarises older turns so long chats stay inside the model's context window and stay cheap. |
+| `chat_node` ⇄ `tools` | The ReAct loop: the model decides which tool to call, sees the result, and repeats (capped per turn). Tool results are wrapped as untrusted data and screened for injection. |
+| `output_guard` | Redacts any API key that leaks into the answer, including mid-stream. |
+| SQLite checkpointer | Persists every thread, and lets `interrupt()` pause the graph for a yes/no approval and resume later. |
+| Background event loop | Streamlit reruns the script on every interaction; the agent and MCP sessions live on one long-lived asyncio thread, and a queue streams tokens back to the UI. |
+
+Voice wraps the graph, so every tool, RAG and human-in-the-loop flow works by voice as well.
 
 ## Run locally
 
